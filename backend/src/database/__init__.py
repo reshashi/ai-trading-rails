@@ -1,5 +1,12 @@
 """Database configuration and models."""
 
+from src.database.connection import (
+    AsyncSessionLocal,
+    close_db,
+    engine,
+    get_db,
+    init_db,
+)
 from src.database.models import (
     Agent,
     AgentStatus,
@@ -14,6 +21,13 @@ from src.database.models import (
 )
 
 __all__ = [
+    # Connection
+    "engine",
+    "AsyncSessionLocal",
+    "get_db",
+    "init_db",
+    "close_db",
+    # Models
     "Base",
     "Agent",
     "AgentStatus",

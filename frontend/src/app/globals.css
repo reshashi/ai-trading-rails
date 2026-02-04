@@ -36,3 +36,14 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: #6b7280;
 }
+
+/* Custom utility classes */
+@layer utilities {
+  .bg-gray-750 {
+    background-color: rgb(38, 47, 63);
+  }
+
+  .hover\:bg-gray-750:hover {
+    background-color: rgb(38, 47, 63);
+  }
+}

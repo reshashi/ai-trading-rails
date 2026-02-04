@@ -7,7 +7,9 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from src.api import agents, leaderboard, trades
 from src.config import get_settings
+from src.database.connection import close_db
 
 logger = structlog.get_logger()
 settings = get_settings()
@@ -21,6 +23,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
     # Shutdown
     logger.info("Shutting down Trading Rails API")
+    await close_db()
 
 
 app = FastAPI(
@@ -52,8 +55,7 @@ async def health() -> dict[str, str]:
     return {"status": "healthy"}
 
 
-# Import and include routers
-# from src.api import agents, trades, leaderboard
-# app.include_router(agents.router, prefix="/api/agents", tags=["agents"])
-# app.include_router(trades.router, prefix="/api/trades", tags=["trades"])
-# app.include_router(leaderboard.router, prefix="/api/leaderboard", tags=["leaderboard"])
+# Include API routers
+app.include_router(agents.router, prefix="/api/agents", tags=["agents"])
+app.include_router(trades.router, prefix="/api/trades", tags=["trades"])
+app.include_router(leaderboard.router, prefix="/api/leaderboard", tags=["leaderboard"])

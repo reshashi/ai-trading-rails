@@ -7,7 +7,7 @@ import structlog
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from src.api import agents, leaderboard, trades
+from src.api import agents, leaderboard, tournaments, trades
 from src.config import get_settings
 from src.database.connection import close_db
 
@@ -59,3 +59,4 @@ async def health() -> dict[str, str]:
 app.include_router(agents.router, prefix="/api/agents", tags=["agents"])
 app.include_router(trades.router, prefix="/api/trades", tags=["trades"])
 app.include_router(leaderboard.router, prefix="/api/leaderboard", tags=["leaderboard"])
+app.include_router(tournaments.router, prefix="/api/tournaments", tags=["tournaments"])

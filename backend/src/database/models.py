@@ -11,11 +11,14 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -297,3 +300,149 @@ class Experiment(Base):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
 
     __table_args__ = (Index("ix_experiments_status", "status"),)
+
+
+# =============================================================================
+# Tournament Models
+# =============================================================================
+
+
+class TournamentStatus(str, enum.Enum):
+    """Tournament lifecycle status."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class GenerationStatus(str, enum.Enum):
+    """Generation lifecycle status within a tournament."""
+
+    PENDING = "pending"
+    SPAWNING = "spawning"
+    TRADING = "trading"
+    EVALUATING = "evaluating"
+    CULLED = "culled"
+    COMPLETE = "complete"
+
+
+class Tournament(Base):
+    """Evolutionary trading tournament."""
+
+    __tablename__ = "tournaments"
+
+    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    hypothesis: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[TournamentStatus] = mapped_column(
+        Enum(TournamentStatus), default=TournamentStatus.PENDING
+    )
+    config: Mapped[Optional[dict]] = mapped_column(JSON)
+    current_generation_num: Mapped[int] = mapped_column(Integer, default=0)
+    max_generations: Mapped[int] = mapped_column(Integer, default=10)
+
+    # Timestamps
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+    # Relationships
+    generations: Mapped[list["Generation"]] = relationship(
+        "Generation", back_populates="tournament", cascade="all, delete-orphan"
+    )
+    knowledge_entries: Mapped[list["KnowledgeEntry"]] = relationship(
+        "KnowledgeEntry", back_populates="tournament", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (Index("ix_tournaments_status", "status"),)
+
+
+class Generation(Base):
+    """A single generation within a tournament."""
+
+    __tablename__ = "generations"
+
+    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tournament_id: Mapped[UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tournaments.id"), nullable=False
+    )
+    generation_num: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[GenerationStatus] = mapped_column(
+        Enum(GenerationStatus), default=GenerationStatus.PENDING
+    )
+
+    # Timing
+    start_time: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    end_time: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    duration_hours: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    # Agent statistics
+    agent_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    survivors: Mapped[int] = mapped_column(Integer, default=0)
+
+    # Performance statistics
+    best_return_pct: Mapped[Optional[float]] = mapped_column(Float)
+    avg_return_pct: Mapped[Optional[float]] = mapped_column(Float)
+
+    # Knowledge
+    knowledge_summary: Mapped[Optional[dict]] = mapped_column(JSON)
+
+    # Timestamps
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    tournament: Mapped["Tournament"] = relationship("Tournament", back_populates="generations")
+
+    __table_args__ = (
+        UniqueConstraint("tournament_id", "generation_num", name="uq_generation_tournament_num"),
+        Index("ix_generations_tournament_id", "tournament_id"),
+        Index("ix_generations_status", "status"),
+    )
+
+
+class KnowledgeEntry(Base):
+    """Knowledge base entry extracted from tournament generations."""
+
+    __tablename__ = "knowledge_entries"
+
+    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    tournament_id: Mapped[UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("tournaments.id"), nullable=False
+    )
+    generation_id: Mapped[Optional[UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("generations.id")
+    )
+    agent_id: Mapped[Optional[UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("agents.id")
+    )
+
+    # Knowledge content
+    category: Mapped[str] = mapped_column(String(100), nullable=False)
+    insight: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, default=0.5)
+    evidence: Mapped[Optional[dict]] = mapped_column(JSON)
+
+    # Validation tracking
+    validated_count: Mapped[int] = mapped_column(Integer, default=0)
+    invalidated_count: Mapped[int] = mapped_column(Integer, default=0)
+
+    # Timestamps
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    # Relationships
+    tournament: Mapped["Tournament"] = relationship(
+        "Tournament", back_populates="knowledge_entries"
+    )
+
+    __table_args__ = (
+        Index("ix_knowledge_entries_tournament_id", "tournament_id"),
+        Index("ix_knowledge_entries_category", "category"),
+        Index("ix_knowledge_entries_confidence", "confidence"),
+    )

@@ -45,6 +45,7 @@ export default function RootLayout({
                   <div className="flex items-center space-x-1">
                     <NavLink href="/">Leaderboard</NavLink>
                     <NavLink href="/agents">Agents</NavLink>
+                    <NavLink href="/tournaments">Tournaments</NavLink>
                     <NavLink href="/hypothesis">Hypothesis Lab</NavLink>
                   </div>
                 </div>

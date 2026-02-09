@@ -1,5 +1,6 @@
 """Pydantic schemas for API request/response validation."""
 
+import re
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Optional
@@ -7,7 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.database.models import AgentStatus, OrderStatus
+from src.database.models import AgentStatus, OrderStatus, TournamentStatus
 
 
 # =============================================================================
@@ -223,3 +224,156 @@ class SuccessResponse(BaseModel):
 
     message: str
     data: Optional[dict[str, Any]] = None
+
+
+# =============================================================================
+# Tournament Schemas
+# =============================================================================
+
+
+class TournamentCreate(BaseModel):
+    """Schema for creating a new tournament."""
+
+    name: str = Field(..., min_length=1, max_length=255, description="Tournament name")
+    hypothesis: str = Field(
+        ..., min_length=10, description="The hypothesis being tested in this tournament"
+    )
+    symbols: list[str] = Field(
+        ..., min_length=1, description="Trading symbols for this tournament"
+    )
+    agent_count: int = Field(
+        default=10, ge=2, le=50, description="Number of agents per generation"
+    )
+    generation_duration_hours: int = Field(
+        default=168, ge=1, le=720, description="Duration of each generation in hours"
+    )
+    max_generations: int = Field(
+        default=10, ge=2, le=50, description="Maximum number of generations"
+    )
+    initial_capital_per_agent: Decimal = Field(
+        default=Decimal("100000"), gt=0, description="Starting capital for each agent"
+    )
+    survival_rate: float = Field(
+        default=0.1, gt=0, lt=1, description="Fraction of agents that survive each generation"
+    )
+
+    @field_validator("symbols")
+    @classmethod
+    def validate_symbols(cls, v: list[str]) -> list[str]:
+        """Validate and sanitize trading symbols."""
+        if len(v) > 20:
+            raise ValueError("Maximum of 20 symbols allowed per tournament")
+        symbol_pattern = re.compile(r"^[A-Za-z0-9\-\.\/\=]{1,20}$")
+        cleaned: list[str] = []
+        for symbol in v:
+            symbol = symbol.strip()
+            if not symbol_pattern.match(symbol):
+                raise ValueError(
+                    f"Invalid symbol '{symbol}': must be 1-20 alphanumeric characters "
+                    "(dashes, dots, slashes, and equals signs also allowed)"
+                )
+            cleaned.append(symbol)
+        return cleaned
+
+
+class TournamentResponse(BaseModel):
+    """Schema for tournament response."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    name: str
+    hypothesis: str
+    status: str
+    config: dict
+    current_generation_num: int
+    max_generations: int
+    created_at: datetime
+    updated_at: datetime
+    completed_at: Optional[datetime] = None
+
+
+class TournamentDetailResponse(TournamentResponse):
+    """Schema for tournament detail response with generation info."""
+
+    generations: list["GenerationResponse"] = []
+    agent_count: int = 0
+    best_return_pct: Optional[float] = None
+
+
+class TournamentListResponse(BaseModel):
+    """Schema for listing tournaments."""
+
+    tournaments: list[TournamentResponse]
+    total: int
+
+
+class GenerationResponse(BaseModel):
+    """Schema for generation response."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    generation_num: int
+    status: str
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+    duration_hours: int
+    agent_count: int
+    survivors: int
+    best_return_pct: Optional[float] = None
+    avg_return_pct: Optional[float] = None
+    knowledge_summary: Optional[dict] = None
+
+
+class KnowledgeEntryResponse(BaseModel):
+    """Schema for knowledge entry response."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    category: str
+    insight: str
+    confidence: float
+    evidence: Optional[dict] = None
+    validated_count: int
+    invalidated_count: int
+
+
+class KnowledgeListResponse(BaseModel):
+    """Schema for listing knowledge entries."""
+
+    entries: list[KnowledgeEntryResponse]
+    total: int
+
+
+class KnowledgeSummaryResponse(BaseModel):
+    """Schema for knowledge summary response."""
+
+    tournament_id: UUID
+    total_entries: int
+    categories: dict[str, int]
+    top_insights: list[KnowledgeEntryResponse]
+    avg_confidence: float
+
+
+class TournamentLeaderboardEntry(BaseModel):
+    """Schema for a single tournament leaderboard entry."""
+
+    rank: int
+    agent_id: UUID
+    agent_name: str
+    generation_num: int
+    total_return_pct: float
+    sharpe_ratio: Optional[float] = None
+    max_drawdown_pct: Optional[float] = None
+    win_rate: Optional[float] = None
+    status: str
+
+
+class TournamentLeaderboardResponse(BaseModel):
+    """Schema for tournament leaderboard response."""
+
+    entries: list[TournamentLeaderboardEntry]
+    total: int
+    tournament_id: UUID

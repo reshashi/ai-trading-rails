@@ -26,6 +26,7 @@ Domain models:
 """
 
 from .generator import StrategyGenerator
+from .historical_data import HistoricalDataManager, TimeWindows
 from .knowledge import KnowledgeBase
 from .models import (
     AgentSimState,
@@ -47,6 +48,7 @@ __all__ = [
     "StrategyGenerator",
     "TournamentSelector",
     "KnowledgeBase",
+    "HistoricalDataManager",
     # Models
     "TournamentConfig",
     "TournamentStatus",
@@ -56,4 +58,5 @@ __all__ = [
     "AgentSimState",
     "SimulatedPosition",
     "SimulatedTrade",
+    "TimeWindows",
 ]

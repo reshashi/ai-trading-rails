@@ -130,6 +130,8 @@ async def create_tournament(tournament_data: TournamentCreate) -> TournamentResp
         "generation_duration_hours": tournament_data.generation_duration_hours,
         "initial_capital_per_agent": str(tournament_data.initial_capital_per_agent),
         "survival_rate": tournament_data.survival_rate,
+        "use_real_data": tournament_data.use_real_data,
+        "timeframe": tournament_data.timeframe,
     }
 
     tournament = {
@@ -229,6 +231,7 @@ async def get_tournament(tournament_id: UUID) -> TournamentDetailResponse:
         generations=[_build_generation_response(g) for g in generations],
         agent_count=len(agents),
         best_return_pct=best_return_pct,
+        time_windows=tournament.get("time_windows"),
     )
 
 

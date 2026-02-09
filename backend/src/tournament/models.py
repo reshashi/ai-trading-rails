@@ -55,6 +55,10 @@ class TournamentConfig:
     # Simulation settings
     seed: int | None = None
     bars_per_generation: int = 168  # One bar per hour for 7 days default
+    # Real historical data settings
+    use_real_data: bool = False
+    timeframe: str = "1h"
+    warmup_bars: int = 50
 
     def __post_init__(self) -> None:
         if self.survival_rate <= 0 or self.survival_rate >= 1:
@@ -84,6 +88,9 @@ class GenerationResult:
     learnings: list[dict[str, Any]]
     duration_hours: float
     status: GenerationStatus = GenerationStatus.COMPLETE
+    data_phase: str = ""  # "training" or "exam" when using real data
+    data_period_start: datetime | None = None
+    data_period_end: datetime | None = None
 
 
 @dataclass

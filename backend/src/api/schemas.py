@@ -256,6 +256,15 @@ class TournamentCreate(BaseModel):
     survival_rate: float = Field(
         default=0.1, gt=0, lt=1, description="Fraction of agents that survive each generation"
     )
+    use_real_data: bool = Field(
+        default=False,
+        description="Use real historical market data instead of synthetic mock data",
+    )
+    timeframe: str = Field(
+        default="1h",
+        pattern="^(1m|5m|15m|30m|1h|4h|1d|1w|1M)$",
+        description="Bar timeframe when using real data",
+    )
 
     @field_validator("symbols")
     @classmethod
@@ -299,6 +308,9 @@ class TournamentDetailResponse(TournamentResponse):
     generations: list["GenerationResponse"] = []
     agent_count: int = 0
     best_return_pct: Optional[float] = None
+    time_windows: Optional[dict] = Field(
+        None, description="Time windows when using real historical data"
+    )
 
 
 class TournamentListResponse(BaseModel):
@@ -324,6 +336,9 @@ class GenerationResponse(BaseModel):
     best_return_pct: Optional[float] = None
     avg_return_pct: Optional[float] = None
     knowledge_summary: Optional[dict] = None
+    data_phase: Optional[str] = Field(
+        None, description="Data phase: 'training' or 'exam' when using real data"
+    )
 
 
 class KnowledgeEntryResponse(BaseModel):

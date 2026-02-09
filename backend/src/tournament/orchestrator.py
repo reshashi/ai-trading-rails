@@ -28,6 +28,7 @@ from ..agents.types import AgentConfig, PerformanceSummary
 from ..services.market_data.models import OHLCV, Timeframe
 from ..services.market_data.service import MockMarketDataService
 from .generator import StrategyGenerator
+from .historical_data import HistoricalDataManager
 from .knowledge import KnowledgeBase
 from .models import (
     AgentSimState,
@@ -477,10 +478,12 @@ class TournamentOrchestrator:
         generator: StrategyGenerator,
         selector: TournamentSelector,
         knowledge_base: KnowledgeBase,
+        historical_data: HistoricalDataManager | None = None,
     ):
         self._generator = generator
         self._selector = selector
         self._knowledge = knowledge_base
+        self._historical_data = historical_data
         self._tournaments: dict[UUID, dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
@@ -534,6 +537,28 @@ class TournamentOrchestrator:
             )
         t["status"] = TournamentStatus.RUNNING
         t["started_at"] = datetime.utcnow()
+
+        # Initialize historical data if using real data
+        config: TournamentConfig = t["config"]
+        if config.use_real_data:
+            if self._historical_data is None:
+                self._historical_data = HistoricalDataManager()
+            time_windows = await self._historical_data.initialize(
+                symbols=config.symbols,
+                bars_per_generation=config.bars_per_generation,
+                max_generations=config.max_generations,
+                warmup_bars=config.warmup_bars,
+                timeframe=config.timeframe,
+                seed=config.seed,
+            )
+            t["time_windows"] = time_windows
+            logger.info(
+                "tournament_historical_data_ready",
+                tournament_id=str(tournament_id),
+                training_period=f"{time_windows.training_start} -> {time_windows.training_end}",
+                exam_period=f"{time_windows.exam_start} -> {time_windows.exam_end}",
+            )
+
         logger.info("tournament_started", tournament_id=str(tournament_id))
 
     async def run_generation(
@@ -586,17 +611,39 @@ class TournamentOrchestrator:
             agent_id_to_config[aid] = ac
             t["all_agent_configs"][aid] = ac.config
 
-        # Step 3: Generate simulated price data for each symbol
-        market_data = MockMarketDataService(seed=config.seed)
-        bars_count = config.bars_per_generation
-        price_data: dict[str, list[OHLCV]] = {}
-        for symbol in config.symbols:
-            bars = await market_data.get_historical(
-                symbol=symbol,
-                timeframe=Timeframe.HOUR_1,
-                bars=bars_count,
+        # Step 3: Get price data (real historical or mock)
+        data_phase = ""
+        data_period_start = None
+        data_period_end = None
+
+        if config.use_real_data and self._historical_data is not None:
+            price_data, data_phase = self._historical_data.get_data_for_generation(
+                generation_num=generation_num,
+                max_generations=config.max_generations,
             )
-            price_data[symbol] = bars
+            # Extract period timestamps from the data
+            first_symbol = config.symbols[0]
+            if price_data.get(first_symbol):
+                data_period_start = price_data[first_symbol][0].timestamp
+                data_period_end = price_data[first_symbol][-1].timestamp
+            logger.info(
+                "generation_using_real_data",
+                phase=data_phase,
+                period_start=str(data_period_start),
+                period_end=str(data_period_end),
+                bars=len(price_data.get(first_symbol, [])),
+            )
+        else:
+            market_data = MockMarketDataService(seed=config.seed)
+            bars_count = config.bars_per_generation
+            price_data: dict[str, list[OHLCV]] = {}
+            for symbol in config.symbols:
+                bars = await market_data.get_historical(
+                    symbol=symbol,
+                    timeframe=Timeframe.HOUR_1,
+                    bars=bars_count,
+                )
+                price_data[symbol] = bars
 
         # Step 4: Simulate trading
         sim_states = self._run_simulation(
@@ -668,6 +715,9 @@ class TournamentOrchestrator:
             learnings=[e.to_dict() for e in learnings],
             duration_hours=float(config.generation_duration_hours),
             status=GenerationStatus.COMPLETE,
+            data_phase=data_phase,
+            data_period_start=data_period_start,
+            data_period_end=data_period_end,
         )
 
         # Validate knowledge against these results
@@ -765,6 +815,12 @@ class TournamentOrchestrator:
 
         knowledge_summary = self._knowledge.synthesize_for_next_generation()
 
+        # Include time windows if using real data
+        time_windows = None
+        tw = t.get("time_windows")
+        if tw is not None:
+            time_windows = tw.to_dict()
+
         return {
             "tournament_id": str(tournament_id),
             "name": t["name"],
@@ -775,11 +831,13 @@ class TournamentOrchestrator:
             "max_generations": config.max_generations,
             "current_generation": t["current_generation"],
             "survival_rate": config.survival_rate,
+            "use_real_data": config.use_real_data,
             "created_at": t["created_at"].isoformat() if t["created_at"] else None,
             "started_at": t["started_at"].isoformat() if t["started_at"] else None,
             "completed_at": t["completed_at"].isoformat() if t["completed_at"] else None,
             "generation_summaries": gen_summaries,
             "knowledge_summary": knowledge_summary,
+            "time_windows": time_windows,
             "error": t.get("error"),
         }
 

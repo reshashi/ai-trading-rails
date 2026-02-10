@@ -31,7 +31,9 @@ from .generator import StrategyGenerator
 from .historical_data import HistoricalDataManager
 from .knowledge import KnowledgeBase
 from .models import (
+    AgentBarState,
     AgentSimState,
+    BarSnapshot,
     GenerationResult,
     GenerationStatus,
     SimulatedPosition,
@@ -39,6 +41,7 @@ from .models import (
     TournamentConfig,
     TournamentStatus,
 )
+from .options_chain import OptionsChainSimulator
 from .selector import TournamentSelector
 
 logger = structlog.get_logger(__name__)
@@ -463,6 +466,66 @@ class _SignalEvaluator:
 
 
 # ---------------------------------------------------------------------------
+# Options signal evaluator
+# ---------------------------------------------------------------------------
+
+
+class _OptionsSignalEvaluator:
+    """Evaluates entry/exit conditions for options strategies.
+
+    Wraps the underlying _SignalEvaluator for the underlying signals,
+    then selects contracts from the chain by delta/DTE target.
+    """
+
+    def __init__(self, underlying_evaluator: _SignalEvaluator):
+        self._eval = underlying_evaluator
+
+    def should_enter(self, entry_signals: list[dict[str, Any]]) -> bool:
+        """Check if any underlying entry signal fires."""
+        for sig in entry_signals:
+            if self._eval.check_signal(sig):
+                return True
+        return False
+
+    def should_exit_option(
+        self,
+        pos: SimulatedPosition,
+        current_option_price: float,
+        bar_idx: int,
+        risk_rules: dict[str, Any],
+    ) -> tuple[bool, str]:
+        """Check if an option position should be closed.
+
+        Checks: expiry, profit target, stop loss.
+        """
+        # Expiry check
+        if pos.expiry_bar >= 0 and bar_idx >= pos.expiry_bar:
+            return True, "expiry"
+
+        # Profit/loss on premium
+        entry_price = float(pos.average_cost)
+        if entry_price > 0:
+            if pos.is_long:
+                pnl_pct = (current_option_price - entry_price) / entry_price
+            else:
+                pnl_pct = (entry_price - current_option_price) / entry_price
+
+            # Take profit at 50% of premium for short options, 100% for long
+            take_profit = risk_rules.get("take_profit_pct", 0.10)
+            option_tp = take_profit * 5 if pos.is_long else take_profit * 2.5
+            if pnl_pct >= option_tp:
+                return True, f"option_take_profit_{pnl_pct:.4f}"
+
+            # Stop loss
+            stop_loss = risk_rules.get("stop_loss_pct", 0.05)
+            option_sl = stop_loss * 3  # Wider stops for options
+            if pnl_pct <= -option_sl:
+                return True, f"option_stop_loss_{pnl_pct:.4f}"
+
+        return False, ""
+
+
+# ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
 
@@ -543,14 +606,25 @@ class TournamentOrchestrator:
         if config.use_real_data:
             if self._historical_data is None:
                 self._historical_data = HistoricalDataManager()
-            time_windows = await self._historical_data.initialize(
-                symbols=config.symbols,
-                bars_per_generation=config.bars_per_generation,
-                max_generations=config.max_generations,
-                warmup_bars=config.warmup_bars,
-                timeframe=config.timeframe,
-                seed=config.seed,
-            )
+
+            if config.start_date and config.end_date:
+                # User-specified date range
+                time_windows = await self._historical_data.initialize_with_dates(
+                    symbols=config.symbols,
+                    start_date=config.start_date,
+                    end_date=config.end_date,
+                    timeframe=config.timeframe,
+                    warmup_bars=config.warmup_bars,
+                )
+            else:
+                time_windows = await self._historical_data.initialize(
+                    symbols=config.symbols,
+                    bars_per_generation=config.bars_per_generation,
+                    max_generations=config.max_generations,
+                    warmup_bars=config.warmup_bars,
+                    timeframe=config.timeframe,
+                    seed=config.seed,
+                )
             t["time_windows"] = time_windows
             logger.info(
                 "tournament_historical_data_ready",
@@ -646,12 +720,15 @@ class TournamentOrchestrator:
                 price_data[symbol] = bars
 
         # Step 4: Simulate trading
-        sim_states = self._run_simulation(
+        sim_states, bar_snapshots = self._run_simulation(
             agent_ids=agent_ids,
             agent_id_to_config=agent_id_to_config,
             price_data=price_data,
             config=config,
         )
+
+        # Store bar snapshots for playback
+        t.setdefault("bar_snapshots", {})[generation_num] = bar_snapshots
 
         # Step 5: Compute performance summaries
         performances: dict[UUID, PerformanceSummary] = {}
@@ -885,7 +962,7 @@ class TournamentOrchestrator:
         agent_id_to_config: dict[UUID, AgentConfig],
         price_data: dict[str, list[OHLCV]],
         config: TournamentConfig,
-    ) -> dict[UUID, AgentSimState]:
+    ) -> tuple[dict[UUID, AgentSimState], list[BarSnapshot]]:
         """Run the trading simulation for all agents over the price data.
 
         For each bar of price data:
@@ -894,6 +971,10 @@ class TournamentOrchestrator:
         3. Execute trades (buy/sell) based on signals
         4. Enforce risk limits (stop loss, daily loss, drawdown kill)
         5. Update portfolio tracking
+        6. Capture bar snapshot for playback
+
+        Returns:
+            Tuple of (agent states, bar snapshots).
         """
         # Initialize agent states
         states: dict[UUID, AgentSimState] = {}
@@ -915,9 +996,24 @@ class TournamentOrchestrator:
         low_history: dict[str, list[float]] = {s: [] for s in config.symbols}
         volume_history: dict[str, list[float]] = {s: [] for s in config.symbols}
 
+        # Options chain simulator (shared across agents)
+        options_sim = OptionsChainSimulator(
+            dte_bars=config.options_dte_default * 24 if config.timeframe == "1h" else config.options_dte_default,
+        )
+
+        # Bar snapshots for playback
+        bar_snapshots: list[BarSnapshot] = []
+
+        # Track which agents traded this bar (for snapshots)
+        bar_trades: dict[UUID, SimulatedTrade] = {}
+
         for bar_idx in range(n_bars):
-            # Collect current bar prices
+            bar_trades.clear()
+
+            # Collect current bar prices and OHLCV
             current_prices: dict[str, Decimal] = {}
+            bar_ohlcv: dict[str, dict[str, float]] = {}
+            bar_timestamp = datetime.utcnow()
             for symbol in config.symbols:
                 bar = price_data[symbol][bar_idx]
                 current_prices[symbol] = bar.close
@@ -925,6 +1021,14 @@ class TournamentOrchestrator:
                 high_history[symbol].append(float(bar.high))
                 low_history[symbol].append(float(bar.low))
                 volume_history[symbol].append(float(bar.volume))
+                bar_ohlcv[symbol] = {
+                    "o": float(bar.open),
+                    "h": float(bar.high),
+                    "l": float(bar.low),
+                    "c": float(bar.close),
+                    "v": float(bar.volume),
+                }
+                bar_timestamp = bar.timestamp
 
             # Reset daily P&L tracking every 24 bars (hourly bars = 1 day)
             if bar_idx > 0 and bar_idx % 24 == 0:
@@ -942,8 +1046,8 @@ class TournamentOrchestrator:
                 ac = agent_id_to_config[aid]
                 strategy_config = ac.config
                 risk_rules = strategy_config.get("risk_rules", {})
+                is_options_agent = strategy_config.get("is_options", False)
 
-                # Evaluate entry signals for each symbol
                 symbols = strategy_config.get("symbols", config.symbols)
                 for symbol in symbols:
                     if symbol not in close_history:
@@ -956,113 +1060,129 @@ class TournamentOrchestrator:
                         volumes=volume_history[symbol],
                     )
 
-                    has_position = symbol in state.positions
                     current_price = current_prices.get(symbol)
                     if current_price is None or current_price <= 0:
                         continue
 
-                    if has_position:
-                        # Check exit signals + risk stops
-                        pos = state.positions[symbol]
-                        should_exit = False
-                        exit_reason = ""
+                    if is_options_agent:
+                        # Options agent processing
+                        self._process_options_agent(
+                            state=state,
+                            symbol=symbol,
+                            current_price=current_price,
+                            current_prices=current_prices,
+                            bar_idx=bar_idx,
+                            evaluator=evaluator,
+                            options_sim=options_sim,
+                            close_history=close_history[symbol],
+                            strategy_config=strategy_config,
+                            risk_rules=risk_rules,
+                            config=config,
+                            bar_trades=bar_trades,
+                        )
+                    else:
+                        # Equity agent processing
+                        has_position = symbol in state.positions
+                        if has_position:
+                            pos = state.positions[symbol]
+                            if pos.is_option:
+                                continue  # Skip option positions in equity loop
+                            should_exit = False
+                            exit_reason = ""
 
-                        # Stop loss check
-                        stop_loss_pct = risk_rules.get("stop_loss_pct", 0.05)
-                        if pos.is_long:
-                            loss_pct = float(
-                                (pos.average_cost - current_price) / pos.average_cost
-                            )
-                            if loss_pct >= stop_loss_pct:
-                                should_exit = True
-                                exit_reason = f"stop_loss_{loss_pct:.4f}"
-                        elif pos.is_short:
-                            loss_pct = float(
-                                (current_price - pos.average_cost) / pos.average_cost
-                            )
-                            if loss_pct >= stop_loss_pct:
-                                should_exit = True
-                                exit_reason = f"stop_loss_{loss_pct:.4f}"
-
-                        # Take profit check
-                        take_profit_pct = risk_rules.get("take_profit_pct", 0.10)
-                        if pos.is_long:
-                            gain_pct = float(
-                                (current_price - pos.average_cost) / pos.average_cost
-                            )
-                            if gain_pct >= take_profit_pct:
-                                should_exit = True
-                                exit_reason = f"take_profit_{gain_pct:.4f}"
-                        elif pos.is_short:
-                            gain_pct = float(
-                                (pos.average_cost - current_price) / pos.average_cost
-                            )
-                            if gain_pct >= take_profit_pct:
-                                should_exit = True
-                                exit_reason = f"take_profit_{gain_pct:.4f}"
-
-                        # Trailing stop check
-                        if risk_rules.get("use_trailing_stop", False):
-                            trailing_pct = risk_rules.get("trailing_stop_pct", 0.02)
-                            if pos.is_long and len(close_history[symbol]) > 1:
-                                peak_since_entry = max(
-                                    close_history[symbol][pos.entry_bar:]
-                                ) if pos.entry_bar < len(close_history[symbol]) else float(
-                                    current_price
+                            stop_loss_pct = risk_rules.get("stop_loss_pct", 0.05)
+                            if pos.is_long:
+                                loss_pct = float(
+                                    (pos.average_cost - current_price) / pos.average_cost
                                 )
-                                drop_from_peak = (
-                                    peak_since_entry - float(current_price)
-                                ) / peak_since_entry if peak_since_entry > 0 else 0
-                                if drop_from_peak >= trailing_pct:
+                                if loss_pct >= stop_loss_pct:
                                     should_exit = True
-                                    exit_reason = f"trailing_stop_{drop_from_peak:.4f}"
+                                    exit_reason = f"stop_loss_{loss_pct:.4f}"
+                            elif pos.is_short:
+                                loss_pct = float(
+                                    (current_price - pos.average_cost) / pos.average_cost
+                                )
+                                if loss_pct >= stop_loss_pct:
+                                    should_exit = True
+                                    exit_reason = f"stop_loss_{loss_pct:.4f}"
 
-                        # Signal-based exit
-                        if not should_exit:
-                            exit_signals = strategy_config.get("exit_signals", [])
-                            for sig in exit_signals:
-                                if evaluator.check_signal(sig):
+                            take_profit_pct = risk_rules.get("take_profit_pct", 0.10)
+                            if pos.is_long:
+                                gain_pct = float(
+                                    (current_price - pos.average_cost) / pos.average_cost
+                                )
+                                if gain_pct >= take_profit_pct:
                                     should_exit = True
-                                    exit_reason = f"signal_{sig.get('type', 'unknown')}"
+                                    exit_reason = f"take_profit_{gain_pct:.4f}"
+                            elif pos.is_short:
+                                gain_pct = float(
+                                    (pos.average_cost - current_price) / pos.average_cost
+                                )
+                                if gain_pct >= take_profit_pct:
+                                    should_exit = True
+                                    exit_reason = f"take_profit_{gain_pct:.4f}"
+
+                            if risk_rules.get("use_trailing_stop", False):
+                                trailing_pct = risk_rules.get("trailing_stop_pct", 0.02)
+                                if pos.is_long and len(close_history[symbol]) > 1:
+                                    peak_since_entry = max(
+                                        close_history[symbol][pos.entry_bar:]
+                                    ) if pos.entry_bar < len(close_history[symbol]) else float(
+                                        current_price
+                                    )
+                                    drop_from_peak = (
+                                        peak_since_entry - float(current_price)
+                                    ) / peak_since_entry if peak_since_entry > 0 else 0
+                                    if drop_from_peak >= trailing_pct:
+                                        should_exit = True
+                                        exit_reason = f"trailing_stop_{drop_from_peak:.4f}"
+
+                            if not should_exit:
+                                exit_signals = strategy_config.get("exit_signals", [])
+                                for sig in exit_signals:
+                                    if evaluator.check_signal(sig):
+                                        should_exit = True
+                                        exit_reason = f"signal_{sig.get('type', 'unknown')}"
+                                        break
+
+                            if should_exit:
+                                self._close_position(state, symbol, current_price, bar_idx, exit_reason)
+                                if state.trades:
+                                    bar_trades[aid] = state.trades[-1]
+
+                        else:
+                            entry_signals = strategy_config.get("entry_signals", [])
+                            any_entry = False
+                            entry_reason = ""
+                            for sig in entry_signals:
+                                if evaluator.check_signal(sig):
+                                    any_entry = True
+                                    entry_reason = sig.get("type", "unknown")
                                     break
 
-                        if should_exit:
-                            self._close_position(state, symbol, current_price, bar_idx, exit_reason)
-
-                    else:
-                        # Check entry signals
-                        entry_signals = strategy_config.get("entry_signals", [])
-                        any_entry = False
-                        entry_reason = ""
-                        for sig in entry_signals:
-                            if evaluator.check_signal(sig):
-                                any_entry = True
-                                entry_reason = sig.get("type", "unknown")
-                                break
-
-                        if any_entry:
-                            # Determine position size
-                            equity = state.total_equity(current_prices)
-                            position_size = self._calculate_position_size(
-                                strategy_config=strategy_config,
-                                equity=equity,
-                                price=current_price,
-                                risk_rules=risk_rules,
-                                config=config,
-                            )
-                            if position_size > 0:
-                                # Determine direction
-                                direction = self._determine_direction(
-                                    strategy_config, evaluator
-                                )
-                                self._open_position(
-                                    state=state,
-                                    symbol=symbol,
+                            if any_entry:
+                                equity = state.total_equity(current_prices)
+                                position_size = self._calculate_position_size(
+                                    strategy_config=strategy_config,
+                                    equity=equity,
                                     price=current_price,
-                                    quantity=position_size if direction == "long" else -position_size,
-                                    bar_idx=bar_idx,
-                                    reason=entry_reason,
+                                    risk_rules=risk_rules,
+                                    config=config,
                                 )
+                                if position_size > 0:
+                                    direction = self._determine_direction(
+                                        strategy_config, evaluator
+                                    )
+                                    self._open_position(
+                                        state=state,
+                                        symbol=symbol,
+                                        price=current_price,
+                                        quantity=position_size if direction == "long" else -position_size,
+                                        bar_idx=bar_idx,
+                                        reason=entry_reason,
+                                    )
+                                    if state.trades:
+                                        bar_trades[aid] = state.trades[-1]
 
                 # Update peak equity and drawdown
                 state.update_peak_and_drawdown(current_prices)
@@ -1070,7 +1190,6 @@ class TournamentOrchestrator:
                 # Check max drawdown kill
                 if float(state.max_drawdown_pct) >= config.max_drawdown_pct:
                     state.drawdown_killed = True
-                    # Force close all positions
                     for sym in list(state.positions.keys()):
                         self._close_position(
                             state, sym, current_prices.get(sym, Decimal("0")),
@@ -1094,6 +1213,59 @@ class TournamentOrchestrator:
                                 bar_idx, "daily_loss_limit"
                             )
 
+            # Capture bar snapshot for playback
+            agent_bar_states: list[AgentBarState] = []
+            for aid, state in states.items():
+                equity_val = float(state.total_equity(current_prices))
+                dd_pct = float(state.max_drawdown_pct) * 100
+                positions_list = []
+                for sym, pos in state.positions.items():
+                    pos_dict: dict[str, Any] = {
+                        "symbol": sym,
+                        "quantity": float(pos.quantity),
+                        "average_cost": float(pos.average_cost),
+                        "is_option": pos.is_option,
+                    }
+                    if pos.is_option:
+                        pos_dict.update({
+                            "option_type": pos.option_type,
+                            "strike": float(pos.strike),
+                            "delta": float(pos.delta),
+                            "theta": float(pos.theta),
+                        })
+                    positions_list.append(pos_dict)
+
+                trade_dict = None
+                if aid in bar_trades:
+                    t = bar_trades[aid]
+                    trade_dict = {
+                        "symbol": t.symbol,
+                        "side": t.side,
+                        "quantity": float(t.quantity),
+                        "price": float(t.price),
+                        "reason": t.reason,
+                        "is_option": t.is_option,
+                        "option_type": t.option_type,
+                    }
+
+                agent_bar_states.append(AgentBarState(
+                    agent_id=aid,
+                    equity=equity_val,
+                    cash=float(state.cash),
+                    positions=positions_list,
+                    trade_this_bar=trade_dict,
+                    drawdown_pct=dd_pct,
+                    is_dead=state.drawdown_killed or state.daily_loss_triggered,
+                ))
+
+            bar_snapshots.append(BarSnapshot(
+                bar_index=bar_idx,
+                timestamp=bar_timestamp,
+                prices={s: float(p) for s, p in current_prices.items()},
+                ohlcv=bar_ohlcv,
+                agents=agent_bar_states,
+            ))
+
         # Close any remaining positions at last bar's prices
         if n_bars > 0:
             final_prices: dict[str, Decimal] = {}
@@ -1107,7 +1279,7 @@ class TournamentOrchestrator:
                         n_bars - 1, "generation_end"
                     )
 
-        return states
+        return states, bar_snapshots
 
     def _open_position(
         self,
@@ -1263,6 +1435,359 @@ class TournamentOrchestrator:
         else:
             # Default: go long
             return "long"
+
+    def _process_options_agent(
+        self,
+        state: AgentSimState,
+        symbol: str,
+        current_price: Decimal,
+        current_prices: dict[str, Decimal],
+        bar_idx: int,
+        evaluator: _SignalEvaluator,
+        options_sim: OptionsChainSimulator,
+        close_history: list[float],
+        strategy_config: dict[str, Any],
+        risk_rules: dict[str, Any],
+        config: TournamentConfig,
+        bar_trades: dict,
+    ) -> None:
+        """Process options-specific logic for one agent on one symbol at one bar."""
+        options_eval = _OptionsSignalEvaluator(evaluator)
+        options_params = strategy_config.get("options_params", {})
+        strategy_type = strategy_config.get("strategy_type", "long_call")
+
+        # Check existing option positions for this symbol
+        option_keys = [
+            k for k, pos in state.positions.items()
+            if pos.is_option and pos.underlying == symbol
+        ]
+
+        for pos_key in option_keys:
+            pos = state.positions[pos_key]
+            # Re-price existing option
+            remaining_dte = max(0, pos.expiry_bar - bar_idx)
+            price, delta, gamma, theta, vega, iv = options_sim.price_existing_option(
+                underlying_price=float(current_price),
+                strike=float(pos.strike),
+                is_call=(pos.option_type == "CALL"),
+                remaining_dte_bars=remaining_dte,
+                close_history=close_history,
+            )
+            # Update Greeks on position
+            pos.delta = Decimal(str(round(delta, 6)))
+            pos.gamma = Decimal(str(round(gamma, 6)))
+            pos.theta = Decimal(str(round(theta, 6)))
+            pos.vega = Decimal(str(round(vega, 6)))
+            pos.iv = Decimal(str(round(iv, 6)))
+
+            # Check exit
+            should_exit, exit_reason = options_eval.should_exit_option(
+                pos, price, bar_idx, risk_rules
+            )
+            if should_exit:
+                self._close_option_position(
+                    state, pos_key, Decimal(str(max(0, price))),
+                    bar_idx, exit_reason, bar_trades
+                )
+
+        # Check for new entries (only if no existing option position for this symbol)
+        has_option_pos = any(
+            pos.is_option and pos.underlying == symbol
+            for pos in state.positions.values()
+        )
+        if has_option_pos:
+            return
+
+        # Check underlying signals
+        entry_signals = strategy_config.get("entry_signals", [])
+        if not options_eval.should_enter(entry_signals):
+            return
+
+        # Generate options chain
+        chain = options_sim.generate_chain(
+            underlying_price=float(current_price),
+            close_history=close_history,
+            dte_bars=options_params.get("dte_bars"),
+        )
+
+        # Select contracts based on strategy type
+        equity = state.total_equity(current_prices)
+        self._execute_options_strategy(
+            state=state,
+            symbol=symbol,
+            bar_idx=bar_idx,
+            chain=chain,
+            strategy_type=strategy_type,
+            options_params=options_params,
+            equity=equity,
+            risk_rules=risk_rules,
+            config=config,
+            bar_trades=bar_trades,
+        )
+
+    def _execute_options_strategy(
+        self,
+        state: AgentSimState,
+        symbol: str,
+        bar_idx: int,
+        chain: "SimulatedOptionsChain",
+        strategy_type: str,
+        options_params: dict[str, Any],
+        equity: Decimal,
+        risk_rules: dict[str, Any],
+        config: TournamentConfig,
+        bar_trades: dict,
+    ) -> None:
+        """Execute an options strategy by opening appropriate positions."""
+        from .options_chain import SimulatedOptionsChain
+
+        dte_bars = options_params.get("dte_bars", 168)
+        leg_group_id = f"{state.agent_id}_{bar_idx}"
+
+        # Max allocation for options = fraction of equity
+        max_alloc = float(equity) * risk_rules.get("max_position_pct", 0.15)
+
+        if strategy_type in ("long_call", "covered_call"):
+            delta_target = options_params.get("delta_target", 0.50)
+            quote = chain.get_by_delta(delta_target, "CALL")
+            if quote and quote.price * 100 <= max_alloc:
+                qty = max(1, int(max_alloc / (quote.price * 100)))
+                self._open_option_position(
+                    state, symbol, quote, qty, bar_idx, dte_bars,
+                    leg_group_id, is_long=True, bar_trades=bar_trades,
+                )
+
+        elif strategy_type == "cash_secured_put":
+            delta_target = abs(options_params.get("delta_target", 0.25))
+            quote = chain.get_by_delta(delta_target, "PUT")
+            if quote and quote.price * 100 <= max_alloc:
+                qty = max(1, int(max_alloc / (quote.strike * 100)))  # Cash-secured
+                self._open_option_position(
+                    state, symbol, quote, qty, bar_idx, dte_bars,
+                    leg_group_id, is_long=False, bar_trades=bar_trades,
+                )
+
+        elif strategy_type == "long_put":
+            delta_target = abs(options_params.get("delta_target", 0.50))
+            quote = chain.get_by_delta(delta_target, "PUT")
+            if quote and quote.price * 100 <= max_alloc:
+                qty = max(1, int(max_alloc / (quote.price * 100)))
+                self._open_option_position(
+                    state, symbol, quote, qty, bar_idx, dte_bars,
+                    leg_group_id, is_long=True, bar_trades=bar_trades,
+                )
+
+        elif strategy_type == "bull_call_spread":
+            long_delta = options_params.get("long_delta", 0.50)
+            short_delta = options_params.get("short_delta", 0.30)
+            long_q = chain.get_by_delta(long_delta, "CALL")
+            short_q = chain.get_by_delta(short_delta, "CALL")
+            if long_q and short_q and long_q.strike < short_q.strike:
+                net_debit = (long_q.price - short_q.price) * 100
+                if net_debit > 0 and net_debit <= max_alloc:
+                    qty = max(1, int(max_alloc / net_debit))
+                    self._open_option_position(
+                        state, symbol, long_q, qty, bar_idx, dte_bars,
+                        leg_group_id, is_long=True, bar_trades=bar_trades,
+                    )
+                    self._open_option_position(
+                        state, symbol, short_q, qty, bar_idx, dte_bars,
+                        leg_group_id, is_long=False, bar_trades=bar_trades,
+                    )
+
+        elif strategy_type == "bear_put_spread":
+            long_delta = abs(options_params.get("long_delta", 0.50))
+            short_delta = abs(options_params.get("short_delta", 0.30))
+            long_q = chain.get_by_delta(long_delta, "PUT")
+            short_q = chain.get_by_delta(short_delta, "PUT")
+            if long_q and short_q and long_q.strike > short_q.strike:
+                net_debit = (long_q.price - short_q.price) * 100
+                if net_debit > 0 and net_debit <= max_alloc:
+                    qty = max(1, int(max_alloc / net_debit))
+                    self._open_option_position(
+                        state, symbol, long_q, qty, bar_idx, dte_bars,
+                        leg_group_id, is_long=True, bar_trades=bar_trades,
+                    )
+                    self._open_option_position(
+                        state, symbol, short_q, qty, bar_idx, dte_bars,
+                        leg_group_id, is_long=False, bar_trades=bar_trades,
+                    )
+
+        elif strategy_type == "iron_condor":
+            put_short_delta = abs(options_params.get("put_short_delta", 0.20))
+            call_short_delta = options_params.get("call_short_delta", 0.20)
+            wing_width = options_params.get("wing_width", 0.05)
+
+            short_put = chain.get_by_delta(put_short_delta, "PUT")
+            short_call = chain.get_by_delta(call_short_delta, "CALL")
+
+            if short_put and short_call:
+                # Find wings
+                long_put_strike = short_put.strike * (1 - wing_width)
+                long_call_strike = short_call.strike * (1 + wing_width)
+                long_put = chain.get_by_strike(long_put_strike, "PUT")
+                long_call = chain.get_by_strike(long_call_strike, "CALL")
+
+                # Fallback: get by wider delta
+                if not long_put:
+                    long_put = chain.get_by_delta(put_short_delta + 0.10, "PUT")
+                if not long_call:
+                    long_call = chain.get_by_delta(call_short_delta + 0.10, "CALL")
+
+                if long_put and long_call:
+                    net_credit = (short_put.price + short_call.price - long_put.price - long_call.price) * 100
+                    if net_credit > 0:
+                        qty = max(1, int(max_alloc / (abs(short_put.strike - long_put.strike) * 100)))
+                        for q, is_long in [(long_put, True), (short_put, False),
+                                           (short_call, False), (long_call, True)]:
+                            self._open_option_position(
+                                state, symbol, q, qty, bar_idx, dte_bars,
+                                leg_group_id, is_long=is_long, bar_trades=bar_trades,
+                            )
+
+        elif strategy_type == "straddle":
+            # Buy ATM call + ATM put
+            call_q = chain.get_by_delta(0.50, "CALL")
+            put_q = chain.get_by_delta(0.50, "PUT")
+            if call_q and put_q:
+                total_cost = (call_q.price + put_q.price) * 100
+                if total_cost <= max_alloc and total_cost > 0:
+                    qty = max(1, int(max_alloc / total_cost))
+                    self._open_option_position(
+                        state, symbol, call_q, qty, bar_idx, dte_bars,
+                        leg_group_id, is_long=True, bar_trades=bar_trades,
+                    )
+                    self._open_option_position(
+                        state, symbol, put_q, qty, bar_idx, dte_bars,
+                        leg_group_id, is_long=True, bar_trades=bar_trades,
+                    )
+
+        elif strategy_type == "strangle":
+            call_delta = options_params.get("call_delta", 0.25)
+            put_delta = abs(options_params.get("put_delta", 0.25))
+            call_q = chain.get_by_delta(call_delta, "CALL")
+            put_q = chain.get_by_delta(put_delta, "PUT")
+            if call_q and put_q:
+                total_cost = (call_q.price + put_q.price) * 100
+                if total_cost <= max_alloc and total_cost > 0:
+                    qty = max(1, int(max_alloc / total_cost))
+                    self._open_option_position(
+                        state, symbol, call_q, qty, bar_idx, dte_bars,
+                        leg_group_id, is_long=True, bar_trades=bar_trades,
+                    )
+                    self._open_option_position(
+                        state, symbol, put_q, qty, bar_idx, dte_bars,
+                        leg_group_id, is_long=True, bar_trades=bar_trades,
+                    )
+
+    def _open_option_position(
+        self,
+        state: AgentSimState,
+        underlying: str,
+        quote: Any,
+        quantity: int,
+        bar_idx: int,
+        dte_bars: int,
+        leg_group_id: str,
+        is_long: bool,
+        bar_trades: dict,
+    ) -> None:
+        """Open an option position."""
+        premium = Decimal(str(quote.price))
+        cost = premium * quantity * 100  # 100 shares per contract
+
+        if is_long:
+            if cost > state.cash:
+                quantity = max(1, int(float(state.cash) / float(premium * 100)))
+                cost = premium * quantity * 100
+                if cost > state.cash:
+                    return
+            state.cash -= cost
+        else:
+            # Short option: receive premium
+            state.cash += cost
+
+        pos_key = f"{underlying}_{quote.option_type}_{quote.strike}_{bar_idx}"
+        state.positions[pos_key] = SimulatedPosition(
+            symbol=pos_key,
+            quantity=Decimal(str(quantity)) if is_long else Decimal(str(-quantity)),
+            average_cost=premium,
+            entry_bar=bar_idx,
+            is_option=True,
+            option_type=quote.option_type,
+            strike=Decimal(str(quote.strike)),
+            expiry_bar=bar_idx + dte_bars,
+            underlying=underlying,
+            contract_multiplier=100,
+            delta=Decimal(str(round(quote.delta, 6))),
+            gamma=Decimal(str(round(quote.gamma, 6))),
+            theta=Decimal(str(round(quote.theta, 6))),
+            vega=Decimal(str(round(quote.vega, 6))),
+            iv=Decimal(str(round(quote.iv, 6))),
+            leg_group_id=leg_group_id,
+        )
+
+        trade = SimulatedTrade(
+            agent_id=state.agent_id,
+            symbol=pos_key,
+            side="BUY" if is_long else "SELL",
+            quantity=Decimal(str(quantity)),
+            price=premium,
+            timestamp=datetime.utcnow(),
+            bar_index=bar_idx,
+            reason=f"options_entry_{quote.option_type}",
+            is_option=True,
+            option_type=quote.option_type,
+            strike=Decimal(str(quote.strike)),
+            underlying=underlying,
+            leg_group_id=leg_group_id,
+        )
+        state.trades.append(trade)
+        bar_trades[state.agent_id] = trade
+
+    def _close_option_position(
+        self,
+        state: AgentSimState,
+        pos_key: str,
+        current_option_price: Decimal,
+        bar_idx: int,
+        reason: str,
+        bar_trades: dict,
+    ) -> None:
+        """Close an existing option position."""
+        pos = state.positions.get(pos_key)
+        if pos is None:
+            return
+
+        qty = abs(pos.quantity)
+        proceeds = current_option_price * qty * pos.contract_multiplier
+
+        if pos.is_long:
+            state.cash += proceeds
+        else:
+            state.cash -= proceeds
+
+        pnl = pos.unrealized_pnl(current_option_price)
+        state.daily_pnl += pnl
+
+        trade = SimulatedTrade(
+            agent_id=state.agent_id,
+            symbol=pos_key,
+            side="SELL" if pos.is_long else "BUY",
+            quantity=qty,
+            price=current_option_price,
+            timestamp=datetime.utcnow(),
+            bar_index=bar_idx,
+            reason=reason,
+            is_option=True,
+            option_type=pos.option_type,
+            strike=pos.strike,
+            underlying=pos.underlying,
+            leg_group_id=pos.leg_group_id,
+        )
+        state.trades.append(trade)
+        bar_trades[state.agent_id] = trade
+        del state.positions[pos_key]
 
     def _compute_performance(
         self,

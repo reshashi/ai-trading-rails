@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.api import agents, leaderboard, tournaments, trades
 from src.config import get_settings
 from src.database.connection import close_db
+from src.tournament import KnowledgeBase, StrategyGenerator, TournamentOrchestrator, TournamentSelector
 
 logger = structlog.get_logger()
 settings = get_settings()
@@ -20,6 +21,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan handler for startup/shutdown events."""
     # Startup
     logger.info("Starting Trading Rails API", env=settings.app_env)
+
+    # Initialize tournament orchestrator as singleton on app state
+    app.state.orchestrator = TournamentOrchestrator(
+        generator=StrategyGenerator(),
+        selector=TournamentSelector(),
+        knowledge_base=KnowledgeBase(),
+    )
+    logger.info("Tournament orchestrator initialized")
+
     yield
     # Shutdown
     logger.info("Shutting down Trading Rails API")

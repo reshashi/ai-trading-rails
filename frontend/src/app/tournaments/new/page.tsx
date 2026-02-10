@@ -1,12 +1,14 @@
 'use client'
 
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { clsx } from 'clsx'
-import { useCreateTournament, useStartTournament } from '@/lib/api'
+import { useCreateTournament, useStartTournament, useValidateDates } from '@/lib/api'
 
 // ===== Types =====
+
+type AssetType = 'equity' | 'options' | 'mixed'
 
 interface FormData {
   name: string
@@ -17,6 +19,9 @@ interface FormData {
   maxGenerations: number
   survivalRate: number
   initialCapitalPerAgent: number
+  assetType: AssetType
+  startDate: string
+  endDate: string
 }
 
 type FormErrors = Partial<Record<keyof FormData, string>>
@@ -51,12 +56,53 @@ export default function NewTournamentPage() {
     maxGenerations: 10,
     survivalRate: 10,
     initialCapitalPerAgent: 100000,
+    assetType: 'equity',
+    startDate: '',
+    endDate: '',
   })
 
   const [errors, setErrors] = useState<FormErrors>({})
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [symbolInput, setSymbolInput] = useState('')
+
+  // Date validation
+  const validateDates = useValidateDates()
+  const [dateValidation, setDateValidation] = useState<{
+    valid: boolean
+    availableBars: number
+    error?: string
+  } | null>(null)
+  const [validatingDates, setValidatingDates] = useState(false)
+
+  // Validate dates when they change
+  useEffect(() => {
+    if (!formData.startDate || !formData.endDate || formData.symbols.length === 0) {
+      setDateValidation(null)
+      return
+    }
+    setValidatingDates(true)
+    const timeout = setTimeout(async () => {
+      try {
+        const result = await validateDates.mutateAsync({
+          symbols: formData.symbols,
+          start_date: formData.startDate,
+          end_date: formData.endDate,
+          timeframe: '1d',
+        })
+        setDateValidation({
+          valid: result.valid,
+          availableBars: result.available_bars,
+          error: result.error,
+        })
+      } catch {
+        setDateValidation({ valid: false, availableBars: 0, error: 'Validation failed' })
+      } finally {
+        setValidatingDates(false)
+      }
+    }, 500)
+    return () => clearTimeout(timeout)
+  }, [formData.startDate, formData.endDate, formData.symbols])
 
   // ===== Field Updates =====
 
@@ -149,6 +195,9 @@ export default function NewTournamentPage() {
           generationDurationHours: formData.generationDurationHours,
           initialCapitalPerAgent: formData.initialCapitalPerAgent,
           maxGenerations: formData.maxGenerations,
+          assetType: formData.assetType,
+          ...(formData.startDate && { startDate: formData.startDate }),
+          ...(formData.endDate && { endDate: formData.endDate }),
         },
       })
 
@@ -312,6 +361,87 @@ export default function NewTournamentPage() {
                 ))}
             </div>
           </div>
+        </div>
+
+        {/* Asset Type */}
+        <div className="rounded-lg bg-gray-800 p-6">
+          <h2 className="mb-1 text-lg font-semibold text-white">Asset Type</h2>
+          <p className="mb-4 text-sm text-gray-400">
+            Choose which instruments agents can trade.
+          </p>
+          <div className="grid grid-cols-3 gap-2">
+            {([
+              { value: 'equity' as const, label: 'Equity', desc: 'Stocks & ETFs only' },
+              { value: 'options' as const, label: 'Options', desc: 'Calls, puts, spreads' },
+              { value: 'mixed' as const, label: 'Mixed', desc: 'Equity + Options' },
+            ]).map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => updateField('assetType', opt.value)}
+                className={clsx(
+                  'rounded-lg border px-4 py-3 text-left transition-colors',
+                  formData.assetType === opt.value
+                    ? 'border-emerald-500 bg-emerald-900/20'
+                    : 'border-gray-700 hover:border-gray-500'
+                )}
+              >
+                <p className={clsx(
+                  'text-sm font-medium',
+                  formData.assetType === opt.value ? 'text-emerald-400' : 'text-gray-300'
+                )}>
+                  {opt.label}
+                </p>
+                <p className="text-xs text-gray-500 mt-0.5">{opt.desc}</p>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Date Range */}
+        <div className="rounded-lg bg-gray-800 p-6">
+          <h2 className="mb-1 text-lg font-semibold text-white">Time Window</h2>
+          <p className="mb-4 text-sm text-gray-400">
+            Select the historical date range for backtesting. Leave empty for default time windows.
+          </p>
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label className="block text-sm font-medium text-gray-300 mb-1">
+                Start Date
+              </label>
+              <input
+                type="date"
+                value={formData.startDate}
+                onChange={(e) => updateField('startDate', e.target.value)}
+                className="block w-full rounded-lg border border-gray-700 bg-gray-900 px-4 py-2 text-white focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-300 mb-1">
+                End Date
+              </label>
+              <input
+                type="date"
+                value={formData.endDate}
+                onChange={(e) => updateField('endDate', e.target.value)}
+                className="block w-full rounded-lg border border-gray-700 bg-gray-900 px-4 py-2 text-white focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+              />
+            </div>
+          </div>
+          {/* Validation feedback */}
+          {validatingDates && (
+            <p className="mt-2 text-xs text-gray-500">Validating date range...</p>
+          )}
+          {dateValidation && !validatingDates && (
+            <p className={clsx(
+              'mt-2 text-xs',
+              dateValidation.valid ? 'text-emerald-400' : 'text-red-400'
+            )}>
+              {dateValidation.valid
+                ? `${dateValidation.availableBars} bars available for selected range`
+                : dateValidation.error || 'Invalid date range'}
+            </p>
+          )}
         </div>
 
         {/* Advanced Settings */}
@@ -486,7 +616,7 @@ export default function NewTournamentPage() {
                 </span>
               ))}
             </div>
-            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4 text-center">
+            <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-5 text-center">
               <div>
                 <p className="text-xs text-gray-500">Agents</p>
                 <p className="text-sm font-medium text-white">{formData.agentCount}</p>
@@ -505,7 +635,16 @@ export default function NewTournamentPage() {
                 <p className="text-xs text-gray-500">Survival</p>
                 <p className="text-sm font-medium text-white">{formData.survivalRate}%</p>
               </div>
+              <div>
+                <p className="text-xs text-gray-500">Asset Type</p>
+                <p className="text-sm font-medium text-white capitalize">{formData.assetType}</p>
+              </div>
             </div>
+            {formData.startDate && formData.endDate && (
+              <p className="mt-3 text-xs text-gray-500 text-center">
+                {formData.startDate} to {formData.endDate}
+              </p>
+            )}
           </div>
         )}
 

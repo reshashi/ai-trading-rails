@@ -265,6 +265,21 @@ class TournamentCreate(BaseModel):
         pattern="^(1m|5m|15m|30m|1h|4h|1d|1w|1M)$",
         description="Bar timeframe when using real data",
     )
+    asset_type: str = Field(
+        default="equity",
+        pattern="^(equity|options|mixed)$",
+        description="Asset type: equity, options, or mixed",
+    )
+    start_date: Optional[str] = Field(
+        None,
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description="Start date (ISO format YYYY-MM-DD)",
+    )
+    end_date: Optional[str] = Field(
+        None,
+        pattern=r"^\d{4}-\d{2}-\d{2}$",
+        description="End date (ISO format YYYY-MM-DD)",
+    )
 
     @field_validator("symbols")
     @classmethod
@@ -392,3 +407,73 @@ class TournamentLeaderboardResponse(BaseModel):
     entries: list[TournamentLeaderboardEntry]
     total: int
     tournament_id: UUID
+
+
+# =============================================================================
+# Playback Schemas
+# =============================================================================
+
+
+class PlaybackBarAgent(BaseModel):
+    """Agent state at a single bar for playback."""
+
+    id: str
+    equity: float
+    cash: float
+    positions_count: int
+    trade: Optional[dict] = None
+    is_dead: bool = False
+    drawdown_pct: float = 0.0
+
+
+class PlaybackBarCandle(BaseModel):
+    """OHLCV candle for a single bar."""
+
+    o: float
+    h: float
+    l: float
+    c: float
+    v: float
+
+
+class PlaybackBar(BaseModel):
+    """A single bar of playback data."""
+
+    bar_index: int
+    timestamp: str
+    candles: dict[str, PlaybackBarCandle]
+    agents: list[PlaybackBarAgent]
+
+
+class PlaybackMetadataResponse(BaseModel):
+    """Metadata for playback of a generation."""
+
+    total_bars: int
+    symbols: list[str]
+    agents: list[dict]
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+
+
+class PlaybackBarsResponse(BaseModel):
+    """Paginated playback bars."""
+
+    bars: list[PlaybackBar]
+    total_bars: int
+
+
+class ValidateDatesRequest(BaseModel):
+    """Request for date validation."""
+
+    symbols: list[str]
+    start_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    timeframe: str = Field(default="1h", pattern="^(1m|5m|15m|30m|1h|4h|1d|1w|1M)$")
+
+
+class ValidateDatesResponse(BaseModel):
+    """Response for date validation."""
+
+    valid: bool
+    available_bars: int = 0
+    error: Optional[str] = None

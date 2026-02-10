@@ -59,6 +59,12 @@ class TournamentConfig:
     use_real_data: bool = False
     timeframe: str = "1h"
     warmup_bars: int = 50
+    # Options settings
+    asset_type: str = "equity"  # "equity" | "options" | "mixed"
+    options_dte_default: int = 30
+    # Date range (ISO dates)
+    start_date: str | None = None  # "2025-06-01"
+    end_date: str | None = None  # "2025-12-31"
 
     def __post_init__(self) -> None:
         if self.survival_rate <= 0 or self.survival_rate >= 1:
@@ -170,6 +176,11 @@ class SimulatedTrade:
     timestamp: datetime
     bar_index: int
     reason: str = ""
+    is_option: bool = False
+    option_type: str = ""  # "CALL" or "PUT"
+    strike: Decimal = Decimal("0")
+    underlying: str = ""
+    leg_group_id: str = ""  # Groups legs of multi-leg strategies
 
     @property
     def notional_value(self) -> Decimal:
@@ -185,6 +196,18 @@ class SimulatedPosition:
     quantity: Decimal  # Positive = long, negative = short
     average_cost: Decimal
     entry_bar: int
+    is_option: bool = False
+    option_type: str = ""  # "CALL" or "PUT"
+    strike: Decimal = Decimal("0")
+    expiry_bar: int = -1  # Bar index when option expires
+    underlying: str = ""
+    contract_multiplier: int = 100
+    delta: Decimal = Decimal("0")
+    gamma: Decimal = Decimal("0")
+    theta: Decimal = Decimal("0")
+    vega: Decimal = Decimal("0")
+    iv: Decimal = Decimal("0")
+    leg_group_id: str = ""
 
     @property
     def is_long(self) -> bool:
@@ -196,11 +219,39 @@ class SimulatedPosition:
 
     def unrealized_pnl(self, current_price: Decimal) -> Decimal:
         """Calculate unrealized P&L at a given price."""
+        if self.is_option:
+            return self.quantity * (current_price - self.average_cost) * self.contract_multiplier
         return self.quantity * (current_price - self.average_cost)
 
     def market_value(self, current_price: Decimal) -> Decimal:
         """Calculate current market value."""
+        if self.is_option:
+            return abs(self.quantity) * current_price * self.contract_multiplier
         return abs(self.quantity) * current_price
+
+
+@dataclass
+class AgentBarState:
+    """Snapshot of one agent's state at a specific bar."""
+
+    agent_id: UUID
+    equity: float
+    cash: float
+    positions: list[dict[str, Any]]
+    trade_this_bar: dict[str, Any] | None
+    drawdown_pct: float
+    is_dead: bool
+
+
+@dataclass
+class BarSnapshot:
+    """Snapshot of all state at a single bar, used for playback."""
+
+    bar_index: int
+    timestamp: datetime
+    prices: dict[str, float]
+    ohlcv: dict[str, dict[str, float]]  # symbol -> {o, h, l, c, v}
+    agents: list[AgentBarState]
 
 
 @dataclass

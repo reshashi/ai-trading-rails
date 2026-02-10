@@ -363,6 +363,15 @@ export default function TournamentDetailPage() {
 
         {/* Control Buttons */}
         <div className="flex items-center gap-2 flex-shrink-0">
+          {/* Watch Playback button - available when there are completed generations */}
+          {generations.length > 0 && (
+            <Link
+              href={`/tournaments/${id}/playback?gen=${tournament.currentGenerationNum}`}
+              className="rounded-lg border border-purple-600 px-4 py-2 text-sm font-medium text-purple-400 transition-colors hover:bg-purple-900/20"
+            >
+              Watch Playback
+            </Link>
+          )}
           {isPending && (
             <button
               onClick={() => startTournament.mutate(id)}

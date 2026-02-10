@@ -1,12 +1,12 @@
-"""Tournament API routes."""
+"""Tournament API routes -- wired to TournamentOrchestrator."""
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Any, Optional
 from uuid import UUID, uuid4
 
 import structlog
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, status
 
 from src.api.schemas import (
     ErrorResponse,
@@ -14,6 +14,11 @@ from src.api.schemas import (
     KnowledgeEntryResponse,
     KnowledgeListResponse,
     KnowledgeSummaryResponse,
+    PlaybackBar,
+    PlaybackBarAgent,
+    PlaybackBarCandle,
+    PlaybackBarsResponse,
+    PlaybackMetadataResponse,
     SuccessResponse,
     TournamentCreate,
     TournamentDetailResponse,
@@ -21,85 +26,96 @@ from src.api.schemas import (
     TournamentLeaderboardResponse,
     TournamentListResponse,
     TournamentResponse,
+    ValidateDatesRequest,
+    ValidateDatesResponse,
 )
+from src.tournament import TournamentConfig, TournamentOrchestrator, TournamentStatus
 
 logger = structlog.get_logger()
 
 router = APIRouter()
 
-# =============================================================================
-# In-memory storage for tournament state
-# =============================================================================
-
-MAX_TOURNAMENTS = 100
-
-_tournaments: dict[UUID, dict] = {}
-_generations: dict[UUID, list[dict]] = {}
-_knowledge: dict[UUID, list[dict]] = {}
-_tournament_agents: dict[UUID, list[dict]] = {}
-
 
 # =============================================================================
-# Helper functions
+# Dependency
 # =============================================================================
 
 
-def _get_tournament_or_404(tournament_id: UUID) -> dict:
-    """Retrieve a tournament from in-memory store or raise 404."""
-    tournament = _tournaments.get(tournament_id)
-    if tournament is None:
-        logger.warning("Tournament not found", tournament_id=str(tournament_id))
+def _get_orchestrator(request: Request) -> TournamentOrchestrator:
+    """Retrieve the singleton TournamentOrchestrator from app state."""
+    return request.app.state.orchestrator
+
+
+def _get_tournament_or_404(orch: TournamentOrchestrator, tournament_id: UUID) -> dict:
+    """Get a tournament dict from the orchestrator, raising 404 if missing."""
+    try:
+        return orch._tournaments[tournament_id]
+    except KeyError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Tournament with ID {tournament_id} not found",
         )
-    return tournament
 
 
-def _build_tournament_response(tournament: dict) -> TournamentResponse:
-    """Build a TournamentResponse from in-memory tournament dict."""
+def _build_tournament_response(t: dict) -> TournamentResponse:
+    """Build a TournamentResponse from an orchestrator tournament dict."""
+    config: TournamentConfig = t["config"]
     return TournamentResponse(
-        id=tournament["id"],
-        name=tournament["name"],
-        hypothesis=tournament["hypothesis"],
-        status=tournament["status"],
-        config=tournament["config"],
-        current_generation_num=tournament["current_generation_num"],
-        max_generations=tournament["max_generations"],
-        created_at=tournament["created_at"],
-        updated_at=tournament["updated_at"],
-        completed_at=tournament.get("completed_at"),
+        id=t["id"],
+        name=t["name"],
+        hypothesis=config.hypothesis,
+        status=t["status"].value,
+        config={
+            "symbols": config.symbols,
+            "agent_count": config.agent_count,
+            "generation_duration_hours": config.generation_duration_hours,
+            "initial_capital_per_agent": str(config.initial_capital_per_agent),
+            "survival_rate": config.survival_rate,
+            "use_real_data": config.use_real_data,
+            "timeframe": config.timeframe,
+        },
+        current_generation_num=t["current_generation"],
+        max_generations=config.max_generations,
+        created_at=t["created_at"],
+        updated_at=t.get("started_at") or t["created_at"],
+        completed_at=t.get("completed_at"),
     )
 
 
-def _build_generation_response(generation: dict) -> GenerationResponse:
-    """Build a GenerationResponse from in-memory generation dict."""
+def _build_generation_response(gen_num: int, result: Any) -> GenerationResponse:
+    """Build a GenerationResponse from a GenerationResult dataclass."""
     return GenerationResponse(
-        id=generation["id"],
-        generation_num=generation["generation_num"],
-        status=generation["status"],
-        start_time=generation.get("start_time"),
-        end_time=generation.get("end_time"),
-        duration_hours=generation["duration_hours"],
-        agent_count=generation["agent_count"],
-        survivors=generation["survivors"],
-        best_return_pct=generation.get("best_return_pct"),
-        avg_return_pct=generation.get("avg_return_pct"),
-        knowledge_summary=generation.get("knowledge_summary"),
+        id=result.best_agent_id,  # Use best_agent_id as a stable ID
+        generation_num=result.generation_num,
+        status=result.status.value,
+        start_time=result.data_period_start,
+        end_time=result.data_period_end,
+        duration_hours=int(result.duration_hours),
+        agent_count=result.agents_started,
+        survivors=result.agents_survived,
+        best_return_pct=result.best_return_pct,
+        avg_return_pct=result.avg_return_pct,
+        knowledge_summary={"learnings_count": len(result.learnings)},
+        data_phase=result.data_phase or None,
     )
 
 
-def _build_knowledge_response(entry: dict) -> KnowledgeEntryResponse:
-    """Build a KnowledgeEntryResponse from in-memory knowledge dict."""
-    return KnowledgeEntryResponse(
-        id=entry["id"],
-        category=entry["category"],
-        insight=entry["insight"],
-        confidence=entry["confidence"],
-        evidence=entry.get("evidence"),
-        validated_count=entry["validated_count"],
-        invalidated_count=entry["invalidated_count"],
-    )
+# =============================================================================
+# Background task runner
+# =============================================================================
+
+
+async def _run_tournament_background(orch: TournamentOrchestrator, tournament_id: UUID) -> None:
+    """Run a full tournament in the background."""
+    try:
+        await orch.run_full_tournament(tournament_id)
+        logger.info("background_tournament_complete", tournament_id=str(tournament_id))
+    except Exception as exc:
+        logger.error(
+            "background_tournament_failed",
+            tournament_id=str(tournament_id),
+            error=str(exc),
+        )
 
 
 # =============================================================================
@@ -112,81 +128,63 @@ def _build_knowledge_response(entry: dict) -> KnowledgeEntryResponse:
     response_model=TournamentResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Create a new tournament",
-    description="Create a new evolutionary trading tournament with the specified configuration.",
 )
-async def create_tournament(tournament_data: TournamentCreate) -> TournamentResponse:
+async def create_tournament(
+    tournament_data: TournamentCreate,
+    request: Request,
+) -> TournamentResponse:
     """Create a new evolutionary trading tournament."""
-    if len(_tournaments) >= MAX_TOURNAMENTS:
-        raise HTTPException(
-            status_code=429,
-            detail="Maximum tournament limit reached",
-        )
-    now = datetime.utcnow()
-    tournament_id = uuid4()
+    orch = _get_orchestrator(request)
 
-    config = {
-        "symbols": tournament_data.symbols,
-        "agent_count": tournament_data.agent_count,
-        "generation_duration_hours": tournament_data.generation_duration_hours,
-        "initial_capital_per_agent": str(tournament_data.initial_capital_per_agent),
-        "survival_rate": tournament_data.survival_rate,
-        "use_real_data": tournament_data.use_real_data,
-        "timeframe": tournament_data.timeframe,
-    }
-
-    tournament = {
-        "id": tournament_id,
-        "name": tournament_data.name,
-        "hypothesis": tournament_data.hypothesis,
-        "status": "pending",
-        "config": config,
-        "current_generation_num": 0,
-        "max_generations": tournament_data.max_generations,
-        "created_at": now,
-        "updated_at": now,
-        "completed_at": None,
-    }
-
-    _tournaments[tournament_id] = tournament
-    _generations[tournament_id] = []
-    _knowledge[tournament_id] = []
-    _tournament_agents[tournament_id] = []
-
-    logger.info(
-        "Created tournament",
-        tournament_id=str(tournament_id),
-        name=tournament_data.name,
-        max_generations=tournament_data.max_generations,
+    config = TournamentConfig(
+        hypothesis=tournament_data.hypothesis,
+        symbols=tournament_data.symbols,
         agent_count=tournament_data.agent_count,
+        generation_duration_hours=tournament_data.generation_duration_hours,
+        max_generations=tournament_data.max_generations,
+        initial_capital_per_agent=tournament_data.initial_capital_per_agent,
+        survival_rate=tournament_data.survival_rate,
+        use_real_data=tournament_data.use_real_data,
+        timeframe=tournament_data.timeframe,
+        asset_type=tournament_data.asset_type,
+        start_date=tournament_data.start_date,
+        end_date=tournament_data.end_date,
     )
 
-    return _build_tournament_response(tournament)
+    try:
+        tournament_id = await orch.create_tournament(
+            name=tournament_data.name,
+            config=config,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+
+    t = orch._tournaments[tournament_id]
+    return _build_tournament_response(t)
 
 
 @router.get(
     "",
     response_model=TournamentListResponse,
     summary="List tournaments",
-    description="Retrieve a paginated list of tournaments with optional status filtering.",
 )
 async def list_tournaments(
+    request: Request,
     status_filter: Optional[str] = Query(None, alias="status"),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=1000),
 ) -> TournamentListResponse:
     """List all tournaments with optional filtering."""
-    tournaments = list(_tournaments.values())
+    orch = _get_orchestrator(request)
+
+    tournaments = list(orch._tournaments.values())
 
     if status_filter is not None:
-        tournaments = [t for t in tournaments if t["status"] == status_filter]
+        tournaments = [t for t in tournaments if t["status"].value == status_filter]
 
-    # Sort by creation time descending
     tournaments.sort(key=lambda t: t["created_at"], reverse=True)
-
     total = len(tournaments)
     tournaments = tournaments[skip : skip + limit]
-
-    logger.info("Listed tournaments", count=len(tournaments), total=total)
 
     return TournamentListResponse(
         tournaments=[_build_tournament_response(t) for t in tournaments],
@@ -199,73 +197,67 @@ async def list_tournaments(
     response_model=TournamentDetailResponse,
     responses={404: {"model": ErrorResponse}},
     summary="Get tournament detail",
-    description="Retrieve a specific tournament by its ID, including generation info.",
 )
-async def get_tournament(tournament_id: UUID) -> TournamentDetailResponse:
+async def get_tournament(tournament_id: UUID, request: Request) -> TournamentDetailResponse:
     """Get a specific tournament with detail information."""
-    tournament = _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
+    config: TournamentConfig = t["config"]
 
-    generations = _generations.get(tournament_id, [])
-    agents = _tournament_agents.get(tournament_id, [])
-
-    # Calculate best return across all generations
+    # Build generation responses from stored results
+    generations = []
     best_return_pct = None
-    for gen in generations:
-        if gen.get("best_return_pct") is not None:
-            if best_return_pct is None or gen["best_return_pct"] > best_return_pct:
-                best_return_pct = gen["best_return_pct"]
+    for gen_num in sorted(t["generation_results"].keys()):
+        result = t["generation_results"][gen_num]
+        generations.append(_build_generation_response(gen_num, result))
+        if best_return_pct is None or result.best_return_pct > best_return_pct:
+            best_return_pct = result.best_return_pct
 
-    logger.info("Retrieved tournament detail", tournament_id=str(tournament_id))
+    # Build time_windows dict if available
+    time_windows = None
+    tw = t.get("time_windows")
+    if tw is not None:
+        time_windows = tw.to_dict()
 
+    resp = _build_tournament_response(t)
     return TournamentDetailResponse(
-        id=tournament["id"],
-        name=tournament["name"],
-        hypothesis=tournament["hypothesis"],
-        status=tournament["status"],
-        config=tournament["config"],
-        current_generation_num=tournament["current_generation_num"],
-        max_generations=tournament["max_generations"],
-        created_at=tournament["created_at"],
-        updated_at=tournament["updated_at"],
-        completed_at=tournament.get("completed_at"),
-        generations=[_build_generation_response(g) for g in generations],
-        agent_count=len(agents),
+        id=resp.id,
+        name=resp.name,
+        hypothesis=resp.hypothesis,
+        status=resp.status,
+        config=resp.config,
+        current_generation_num=resp.current_generation_num,
+        max_generations=resp.max_generations,
+        created_at=resp.created_at,
+        updated_at=resp.updated_at,
+        completed_at=resp.completed_at,
+        generations=generations,
+        agent_count=len(t.get("all_agent_configs", {})),
         best_return_pct=best_return_pct,
-        time_windows=tournament.get("time_windows"),
+        time_windows=time_windows,
     )
 
 
 @router.delete(
     "/{tournament_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    responses={
-        404: {"model": ErrorResponse},
-        409: {"model": ErrorResponse},
-    },
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
     summary="Delete a tournament",
-    description="Delete a tournament. Only allowed if status is pending or completed.",
 )
-async def delete_tournament(tournament_id: UUID) -> None:
+async def delete_tournament(tournament_id: UUID, request: Request) -> None:
     """Delete a tournament (only if pending or completed)."""
-    tournament = _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    if tournament["status"] not in ("pending", "completed", "failed"):
-        logger.warning(
-            "Cannot delete active tournament",
-            tournament_id=str(tournament_id),
-            status=tournament["status"],
-        )
+    allowed = {TournamentStatus.PENDING, TournamentStatus.COMPLETED, TournamentStatus.FAILED}
+    if t["status"] not in allowed:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot delete tournament with status '{tournament['status']}'. "
+            detail=f"Cannot delete tournament with status '{t['status'].value}'. "
             "Only pending, completed, or failed tournaments can be deleted.",
         )
 
-    del _tournaments[tournament_id]
-    _generations.pop(tournament_id, None)
-    _knowledge.pop(tournament_id, None)
-    _tournament_agents.pop(tournament_id, None)
-
+    del orch._tournaments[tournament_id]
     logger.info("Deleted tournament", tournament_id=str(tournament_id))
 
 
@@ -277,214 +269,98 @@ async def delete_tournament(tournament_id: UUID) -> None:
 @router.post(
     "/{tournament_id}/start",
     response_model=TournamentResponse,
-    responses={
-        404: {"model": ErrorResponse},
-        409: {"model": ErrorResponse},
-    },
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
     summary="Start a tournament",
-    description="Start a pending tournament, kicking off generation 1.",
 )
-async def start_tournament(tournament_id: UUID) -> TournamentResponse:
-    """Start a pending tournament."""
-    tournament = _get_tournament_or_404(tournament_id)
+async def start_tournament(
+    tournament_id: UUID,
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> TournamentResponse:
+    """Start a pending tournament and run it in the background."""
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    if tournament["status"] != "pending":
+    if t["status"] != TournamentStatus.PENDING:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot start tournament with status '{tournament['status']}'. "
+            detail=f"Cannot start tournament with status '{t['status'].value}'. "
             "Only pending tournaments can be started.",
         )
 
-    now = datetime.utcnow()
-    tournament["status"] = "running"
-    tournament["current_generation_num"] = 1
-    tournament["updated_at"] = now
+    await orch.start_tournament(tournament_id)
 
-    # Create generation 1
-    config = tournament["config"]
-    generation = {
-        "id": uuid4(),
-        "tournament_id": tournament_id,
-        "generation_num": 1,
-        "status": "spawning",
-        "start_time": now,
-        "end_time": None,
-        "duration_hours": config["generation_duration_hours"],
-        "agent_count": config["agent_count"],
-        "survivors": 0,
-        "best_return_pct": None,
-        "avg_return_pct": None,
-        "knowledge_summary": None,
-        "created_at": now,
-    }
+    # Run the full tournament in the background
+    background_tasks.add_task(_run_tournament_background, orch, tournament_id)
 
-    _generations[tournament_id].append(generation)
-
-    logger.info(
-        "Started tournament",
-        tournament_id=str(tournament_id),
-        generation_num=1,
-        agent_count=config["agent_count"],
-    )
-
-    return _build_tournament_response(tournament)
+    return _build_tournament_response(t)
 
 
 @router.post(
     "/{tournament_id}/pause",
     response_model=TournamentResponse,
-    responses={
-        404: {"model": ErrorResponse},
-        409: {"model": ErrorResponse},
-    },
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
     summary="Pause a running tournament",
-    description="Pause a currently running tournament.",
 )
-async def pause_tournament(tournament_id: UUID) -> TournamentResponse:
+async def pause_tournament(tournament_id: UUID, request: Request) -> TournamentResponse:
     """Pause a running tournament."""
-    tournament = _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    if tournament["status"] != "running":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot pause tournament with status '{tournament['status']}'. "
-            "Only running tournaments can be paused.",
-        )
+    try:
+        await orch.pause_tournament(tournament_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
-    tournament["status"] = "paused"
-    tournament["updated_at"] = datetime.utcnow()
-
-    logger.info("Paused tournament", tournament_id=str(tournament_id))
-
-    return _build_tournament_response(tournament)
+    return _build_tournament_response(t)
 
 
 @router.post(
     "/{tournament_id}/resume",
     response_model=TournamentResponse,
-    responses={
-        404: {"model": ErrorResponse},
-        409: {"model": ErrorResponse},
-    },
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
     summary="Resume a paused tournament",
-    description="Resume a previously paused tournament.",
 )
-async def resume_tournament(tournament_id: UUID) -> TournamentResponse:
+async def resume_tournament(tournament_id: UUID, request: Request) -> TournamentResponse:
     """Resume a paused tournament."""
-    tournament = _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    if tournament["status"] != "paused":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot resume tournament with status '{tournament['status']}'. "
-            "Only paused tournaments can be resumed.",
-        )
+    try:
+        await orch.resume_tournament(tournament_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
 
-    tournament["status"] = "running"
-    tournament["updated_at"] = datetime.utcnow()
-
-    logger.info("Resumed tournament", tournament_id=str(tournament_id))
-
-    return _build_tournament_response(tournament)
+    return _build_tournament_response(t)
 
 
 @router.post(
     "/{tournament_id}/advance",
     response_model=TournamentResponse,
-    responses={
-        404: {"model": ErrorResponse},
-        409: {"model": ErrorResponse},
-    },
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
     summary="Advance to next generation",
-    description="Manually advance a running tournament to the next generation.",
 )
-async def advance_tournament(tournament_id: UUID) -> TournamentResponse:
+async def advance_tournament(tournament_id: UUID, request: Request) -> TournamentResponse:
     """Manually advance a running tournament to the next generation."""
-    tournament = _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    if tournament["status"] != "running":
+    if t["status"] != TournamentStatus.RUNNING:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Cannot advance tournament with status '{tournament['status']}'. "
+            detail=f"Cannot advance tournament with status '{t['status'].value}'. "
             "Only running tournaments can be advanced.",
         )
 
-    current_gen = tournament["current_generation_num"]
-    max_gen = tournament["max_generations"]
-
-    if current_gen >= max_gen:
-        # Tournament is complete
-        now = datetime.utcnow()
-        tournament["status"] = "completed"
-        tournament["completed_at"] = now
-        tournament["updated_at"] = now
-
-        # Mark current generation as complete
-        generations = _generations.get(tournament_id, [])
-        for gen in generations:
-            if gen["generation_num"] == current_gen and gen["status"] != "complete":
-                gen["status"] = "complete"
-                gen["end_time"] = now
-
-        logger.info(
-            "Tournament completed",
-            tournament_id=str(tournament_id),
-            final_generation=current_gen,
+    try:
+        result = await orch.advance_to_next_generation(tournament_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Generation failed: {exc}",
         )
 
-        return _build_tournament_response(tournament)
-
-    now = datetime.utcnow()
-
-    # Mark current generation as complete
-    generations = _generations.get(tournament_id, [])
-    for gen in generations:
-        if gen["generation_num"] == current_gen and gen["status"] != "complete":
-            gen["status"] = "complete"
-            gen["end_time"] = now
-
-    # Advance to next generation
-    next_gen = current_gen + 1
-    tournament["current_generation_num"] = next_gen
-    tournament["updated_at"] = now
-
-    config = tournament["config"]
-    survival_rate = config.get("survival_rate", 0.1)
-    agent_count = config["agent_count"]
-    survivors = max(1, int(agent_count * survival_rate))
-
-    # Create next generation
-    generation = {
-        "id": uuid4(),
-        "tournament_id": tournament_id,
-        "generation_num": next_gen,
-        "status": "spawning",
-        "start_time": now,
-        "end_time": None,
-        "duration_hours": config["generation_duration_hours"],
-        "agent_count": agent_count,
-        "survivors": 0,
-        "best_return_pct": None,
-        "avg_return_pct": None,
-        "knowledge_summary": None,
-        "created_at": now,
-    }
-
-    # Update previous generation survivors count
-    for gen in generations:
-        if gen["generation_num"] == current_gen:
-            gen["survivors"] = survivors
-
-    _generations[tournament_id].append(generation)
-
-    logger.info(
-        "Advanced tournament to next generation",
-        tournament_id=str(tournament_id),
-        generation_num=next_gen,
-        previous_survivors=survivors,
-    )
-
-    return _build_tournament_response(tournament)
+    return _build_tournament_response(t)
 
 
 # =============================================================================
@@ -497,22 +373,18 @@ async def advance_tournament(tournament_id: UUID) -> TournamentResponse:
     response_model=list[GenerationResponse],
     responses={404: {"model": ErrorResponse}},
     summary="List all generations",
-    description="Retrieve all generations for a specific tournament.",
 )
-async def list_generations(tournament_id: UUID) -> list[GenerationResponse]:
+async def list_generations(tournament_id: UUID, request: Request) -> list[GenerationResponse]:
     """List all generations for a tournament."""
-    _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    generations = _generations.get(tournament_id, [])
-    generations_sorted = sorted(generations, key=lambda g: g["generation_num"])
+    results = []
+    for gen_num in sorted(t["generation_results"].keys()):
+        result = t["generation_results"][gen_num]
+        results.append(_build_generation_response(gen_num, result))
 
-    logger.info(
-        "Listed generations",
-        tournament_id=str(tournament_id),
-        count=len(generations_sorted),
-    )
-
-    return [_build_generation_response(g) for g in generations_sorted]
+    return results
 
 
 @router.get(
@@ -520,33 +392,22 @@ async def list_generations(tournament_id: UUID) -> list[GenerationResponse]:
     response_model=GenerationResponse,
     responses={404: {"model": ErrorResponse}},
     summary="Get generation detail",
-    description="Retrieve a specific generation by its number within a tournament.",
 )
-async def get_generation(tournament_id: UUID, gen_num: int) -> GenerationResponse:
+async def get_generation(
+    tournament_id: UUID, gen_num: int, request: Request
+) -> GenerationResponse:
     """Get a specific generation by number."""
-    _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    generations = _generations.get(tournament_id, [])
-    generation = next((g for g in generations if g["generation_num"] == gen_num), None)
-
-    if generation is None:
-        logger.warning(
-            "Generation not found",
-            tournament_id=str(tournament_id),
-            generation_num=gen_num,
-        )
+    result = await orch.get_generation_results(tournament_id, gen_num)
+    if result is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Generation {gen_num} not found in tournament {tournament_id}",
         )
 
-    logger.info(
-        "Retrieved generation",
-        tournament_id=str(tournament_id),
-        generation_num=gen_num,
-    )
-
-    return _build_generation_response(generation)
+    return _build_generation_response(gen_num, result)
 
 
 @router.get(
@@ -554,53 +415,53 @@ async def get_generation(tournament_id: UUID, gen_num: int) -> GenerationRespons
     response_model=list[TournamentLeaderboardEntry],
     responses={404: {"model": ErrorResponse}},
     summary="Get agents for a generation",
-    description="Retrieve all agents participating in a specific generation.",
 )
 async def get_generation_agents(
-    tournament_id: UUID, gen_num: int
+    tournament_id: UUID, gen_num: int, request: Request
 ) -> list[TournamentLeaderboardEntry]:
     """Get agents for a specific generation."""
-    _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    # Verify generation exists
-    generations = _generations.get(tournament_id, [])
-    generation = next((g for g in generations if g["generation_num"] == gen_num), None)
-
-    if generation is None:
+    result = await orch.get_generation_results(tournament_id, gen_num)
+    if result is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Generation {gen_num} not found in tournament {tournament_id}",
         )
 
-    # Filter agents for this generation
-    agents = _tournament_agents.get(tournament_id, [])
-    gen_agents = [a for a in agents if a.get("generation_num") == gen_num]
+    # Build leaderboard from all_performance for agents in this generation
+    all_perf = t.get("all_performance", {})
+    all_configs = t.get("all_agent_configs", {})
 
-    # Sort by return descending and assign ranks
-    gen_agents.sort(key=lambda a: a.get("total_return_pct", 0), reverse=True)
+    # Collect agent IDs from this generation's result
+    gen_agent_ids = list(result.survivor_ids) + list(result.culled_ids)
 
     entries = []
-    for rank, agent in enumerate(gen_agents, 1):
+    for rank, aid in enumerate(gen_agent_ids, 1):
+        perf = all_perf.get(aid)
+        cfg = all_configs.get(aid, {})
+        if perf is None:
+            continue
+        is_survivor = aid in result.survivor_ids
         entries.append(
             TournamentLeaderboardEntry(
                 rank=rank,
-                agent_id=agent["agent_id"],
-                agent_name=agent["agent_name"],
+                agent_id=aid,
+                agent_name=cfg.get("strategy_type", "unknown"),
                 generation_num=gen_num,
-                total_return_pct=agent.get("total_return_pct", 0.0),
-                sharpe_ratio=agent.get("sharpe_ratio"),
-                max_drawdown_pct=agent.get("max_drawdown_pct"),
-                win_rate=agent.get("win_rate"),
-                status=agent.get("status", "active"),
+                total_return_pct=float(perf.total_return_pct),
+                sharpe_ratio=float(perf.sharpe_ratio) if perf.sharpe_ratio else None,
+                max_drawdown_pct=float(perf.max_drawdown_pct) if perf.max_drawdown_pct else None,
+                win_rate=float(perf.win_rate) if perf.win_rate else None,
+                status="survived" if is_survivor else "culled",
             )
         )
 
-    logger.info(
-        "Retrieved generation agents",
-        tournament_id=str(tournament_id),
-        generation_num=gen_num,
-        count=len(entries),
-    )
+    # Sort by return descending and re-rank
+    entries.sort(key=lambda e: e.total_return_pct, reverse=True)
+    for i, entry in enumerate(entries):
+        entry.rank = i + 1
 
     return entries
 
@@ -615,41 +476,44 @@ async def get_generation_agents(
     response_model=KnowledgeListResponse,
     responses={404: {"model": ErrorResponse}},
     summary="Get knowledge base entries",
-    description="Retrieve knowledge base entries for a tournament with optional filtering.",
 )
 async def get_knowledge(
     tournament_id: UUID,
-    category: Optional[str] = Query(None, description="Filter by category"),
-    min_confidence: Optional[float] = Query(None, ge=0, le=1, description="Minimum confidence"),
+    request: Request,
+    category: Optional[str] = Query(None),
+    min_confidence: Optional[float] = Query(None, ge=0, le=1),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=1000),
 ) -> KnowledgeListResponse:
     """Get knowledge base entries for a tournament."""
-    _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    _get_tournament_or_404(orch, tournament_id)
 
-    entries = _knowledge.get(tournament_id, [])
+    all_entries = orch.knowledge_base.entries
 
     if category is not None:
-        entries = [e for e in entries if e["category"] == category]
+        all_entries = [e for e in all_entries if e.category == category]
 
     if min_confidence is not None:
-        entries = [e for e in entries if e["confidence"] >= min_confidence]
+        all_entries = [e for e in all_entries if e.confidence >= min_confidence]
 
-    # Sort by confidence descending
-    entries.sort(key=lambda e: e["confidence"], reverse=True)
-
-    total = len(entries)
-    entries = entries[skip : skip + limit]
-
-    logger.info(
-        "Retrieved knowledge entries",
-        tournament_id=str(tournament_id),
-        count=len(entries),
-        total=total,
-    )
+    all_entries.sort(key=lambda e: e.confidence, reverse=True)
+    total = len(all_entries)
+    page = all_entries[skip : skip + limit]
 
     return KnowledgeListResponse(
-        entries=[_build_knowledge_response(e) for e in entries],
+        entries=[
+            KnowledgeEntryResponse(
+                id=e.id,
+                category=e.category,
+                insight=e.insight,
+                confidence=e.confidence,
+                evidence=e.evidence,
+                validated_count=e.validated_count,
+                invalidated_count=e.invalidated_count,
+            )
+            for e in page
+        ],
         total=total,
     )
 
@@ -659,41 +523,43 @@ async def get_knowledge(
     response_model=KnowledgeSummaryResponse,
     responses={404: {"model": ErrorResponse}},
     summary="Get knowledge summary",
-    description="Get a synthesized summary of all knowledge entries for a tournament.",
 )
-async def get_knowledge_summary(tournament_id: UUID) -> KnowledgeSummaryResponse:
+async def get_knowledge_summary(tournament_id: UUID, request: Request) -> KnowledgeSummaryResponse:
     """Get synthesized knowledge summary for a tournament."""
-    _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    _get_tournament_or_404(orch, tournament_id)
 
-    entries = _knowledge.get(tournament_id, [])
+    summary = orch.knowledge_base.synthesize_for_next_generation()
+    all_entries = orch.knowledge_base.entries
 
     # Calculate category counts
     categories: dict[str, int] = {}
     total_confidence = 0.0
+    for entry in all_entries:
+        categories[entry.category] = categories.get(entry.category, 0) + 1
+        total_confidence += entry.confidence
 
-    for entry in entries:
-        cat = entry["category"]
-        categories[cat] = categories.get(cat, 0) + 1
-        total_confidence += entry["confidence"]
+    avg_confidence = total_confidence / len(all_entries) if all_entries else 0.0
 
-    # Get top insights (highest confidence)
-    sorted_entries = sorted(entries, key=lambda e: e["confidence"], reverse=True)
-    top_entries = sorted_entries[:10]
-
-    avg_confidence = total_confidence / len(entries) if entries else 0.0
-
-    logger.info(
-        "Retrieved knowledge summary",
-        tournament_id=str(tournament_id),
-        total_entries=len(entries),
-        categories=categories,
-    )
+    # Top insights by confidence
+    sorted_entries = sorted(all_entries, key=lambda e: e.confidence, reverse=True)[:10]
 
     return KnowledgeSummaryResponse(
         tournament_id=tournament_id,
-        total_entries=len(entries),
+        total_entries=len(all_entries),
         categories=categories,
-        top_insights=[_build_knowledge_response(e) for e in top_entries],
+        top_insights=[
+            KnowledgeEntryResponse(
+                id=e.id,
+                category=e.category,
+                insight=e.insight,
+                confidence=e.confidence,
+                evidence=e.evidence,
+                validated_count=e.validated_count,
+                invalidated_count=e.invalidated_count,
+            )
+            for e in sorted_entries
+        ],
         avg_confidence=round(avg_confidence, 4),
     )
 
@@ -708,53 +574,215 @@ async def get_knowledge_summary(tournament_id: UUID) -> KnowledgeSummaryResponse
     response_model=TournamentLeaderboardResponse,
     responses={404: {"model": ErrorResponse}},
     summary="Tournament leaderboard",
-    description="Get the leaderboard for a specific tournament across all generations.",
 )
 async def get_tournament_leaderboard(
     tournament_id: UUID,
-    generation_num: Optional[int] = Query(None, description="Filter by generation number"),
+    request: Request,
+    generation_num: Optional[int] = Query(None),
     skip: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=100),
 ) -> TournamentLeaderboardResponse:
     """Get tournament-specific leaderboard."""
-    _get_tournament_or_404(tournament_id)
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
 
-    agents = _tournament_agents.get(tournament_id, [])
+    all_perf = t.get("all_performance", {})
+    all_configs = t.get("all_agent_configs", {})
+    gen_results = t.get("generation_results", {})
 
-    if generation_num is not None:
-        agents = [a for a in agents if a.get("generation_num") == generation_num]
+    # Build a mapping of agent_id -> generation_num
+    agent_gen_map: dict[UUID, int] = {}
+    for gn, result in gen_results.items():
+        for aid in list(result.survivor_ids) + list(result.culled_ids):
+            agent_gen_map[aid] = gn
+
+    # Build entries
+    raw_entries = []
+    for aid, perf in all_perf.items():
+        gn = agent_gen_map.get(aid, 0)
+        if generation_num is not None and gn != generation_num:
+            continue
+        cfg = all_configs.get(aid, {})
+        raw_entries.append({
+            "agent_id": aid,
+            "agent_name": cfg.get("strategy_type", "unknown"),
+            "generation_num": gn,
+            "total_return_pct": float(perf.total_return_pct),
+            "sharpe_ratio": float(perf.sharpe_ratio) if perf.sharpe_ratio else None,
+            "max_drawdown_pct": float(perf.max_drawdown_pct) if perf.max_drawdown_pct else None,
+            "win_rate": float(perf.win_rate) if perf.win_rate else None,
+        })
 
     # Sort by return descending
-    agents.sort(key=lambda a: a.get("total_return_pct", 0), reverse=True)
-
-    total = len(agents)
-    paginated = agents[skip : skip + limit]
+    raw_entries.sort(key=lambda e: e["total_return_pct"], reverse=True)
+    total = len(raw_entries)
+    paginated = raw_entries[skip : skip + limit]
 
     entries = []
-    for rank, agent in enumerate(paginated, start=skip + 1):
+    for rank, e in enumerate(paginated, start=skip + 1):
         entries.append(
             TournamentLeaderboardEntry(
                 rank=rank,
-                agent_id=agent["agent_id"],
-                agent_name=agent["agent_name"],
-                generation_num=agent.get("generation_num", 0),
-                total_return_pct=agent.get("total_return_pct", 0.0),
-                sharpe_ratio=agent.get("sharpe_ratio"),
-                max_drawdown_pct=agent.get("max_drawdown_pct"),
-                win_rate=agent.get("win_rate"),
-                status=agent.get("status", "active"),
+                agent_id=e["agent_id"],
+                agent_name=e["agent_name"],
+                generation_num=e["generation_num"],
+                total_return_pct=e["total_return_pct"],
+                sharpe_ratio=e["sharpe_ratio"],
+                max_drawdown_pct=e["max_drawdown_pct"],
+                win_rate=e["win_rate"],
+                status="active",
             )
         )
-
-    logger.info(
-        "Retrieved tournament leaderboard",
-        tournament_id=str(tournament_id),
-        total=total,
-        returned=len(entries),
-    )
 
     return TournamentLeaderboardResponse(
         entries=entries,
         total=total,
         tournament_id=tournament_id,
     )
+
+
+# =============================================================================
+# Date Validation Endpoint
+# =============================================================================
+
+
+@router.post(
+    "/validate-dates",
+    response_model=ValidateDatesResponse,
+    summary="Validate date range for tournament",
+)
+async def validate_dates(body: ValidateDatesRequest) -> ValidateDatesResponse:
+    """Check if sufficient data is available for the given date range."""
+    from src.tournament.historical_data import HistoricalDataManager
+
+    try:
+        mgr = HistoricalDataManager()
+        tw = await mgr.initialize_with_dates(
+            symbols=body.symbols,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            timeframe=body.timeframe,
+        )
+        return ValidateDatesResponse(
+            valid=True,
+            available_bars=tw.training_bars,
+        )
+    except Exception as exc:
+        return ValidateDatesResponse(
+            valid=False,
+            available_bars=0,
+            error=str(exc),
+        )
+
+
+# =============================================================================
+# Playback Endpoints
+# =============================================================================
+
+
+@router.get(
+    "/{tournament_id}/playback/metadata",
+    response_model=PlaybackMetadataResponse,
+    responses={404: {"model": ErrorResponse}},
+    summary="Get playback metadata",
+)
+async def get_playback_metadata(
+    tournament_id: UUID,
+    request: Request,
+    gen: int = Query(1, ge=1, description="Generation number"),
+) -> PlaybackMetadataResponse:
+    """Get metadata needed to initialize playback for a generation."""
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
+    config: TournamentConfig = t["config"]
+
+    bar_snapshots = t.get("bar_snapshots", {}).get(gen)
+    if not bar_snapshots:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No playback data for generation {gen}",
+        )
+
+    # Build agent info from configs
+    all_configs = t.get("all_agent_configs", {})
+    gen_result = t.get("generation_results", {}).get(gen)
+    gen_agent_ids = []
+    if gen_result:
+        gen_agent_ids = list(gen_result.survivor_ids) + list(gen_result.culled_ids)
+
+    agents = []
+    for aid in gen_agent_ids:
+        cfg = all_configs.get(aid, {})
+        agents.append({
+            "id": str(aid),
+            "name": cfg.get("strategy_type", "unknown"),
+            "strategy_type": cfg.get("strategy_type", "unknown"),
+            "is_options": cfg.get("is_options", False),
+        })
+
+    start_time = bar_snapshots[0].timestamp.isoformat() if bar_snapshots else None
+    end_time = bar_snapshots[-1].timestamp.isoformat() if bar_snapshots else None
+
+    return PlaybackMetadataResponse(
+        total_bars=len(bar_snapshots),
+        symbols=config.symbols,
+        agents=agents,
+        start_time=start_time,
+        end_time=end_time,
+    )
+
+
+@router.get(
+    "/{tournament_id}/playback/bars",
+    response_model=PlaybackBarsResponse,
+    responses={404: {"model": ErrorResponse}},
+    summary="Get playback bars",
+)
+async def get_playback_bars(
+    tournament_id: UUID,
+    request: Request,
+    gen: int = Query(1, ge=1, description="Generation number"),
+    start: int = Query(0, ge=0, alias="from", description="Start bar index"),
+    end: int = Query(50, ge=1, alias="to", description="End bar index (exclusive)"),
+) -> PlaybackBarsResponse:
+    """Get a range of playback bars for streaming playback."""
+    orch = _get_orchestrator(request)
+    t = _get_tournament_or_404(orch, tournament_id)
+
+    bar_snapshots = t.get("bar_snapshots", {}).get(gen)
+    if not bar_snapshots:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No playback data for generation {gen}",
+        )
+
+    total_bars = len(bar_snapshots)
+    clamped_end = min(end, total_bars)
+    selected = bar_snapshots[start:clamped_end]
+
+    bars: list[PlaybackBar] = []
+    for snap in selected:
+        candles = {
+            sym: PlaybackBarCandle(**ohlcv)
+            for sym, ohlcv in snap.ohlcv.items()
+        }
+        agents = [
+            PlaybackBarAgent(
+                id=str(a.agent_id),
+                equity=a.equity,
+                cash=a.cash,
+                positions_count=len(a.positions),
+                trade=a.trade_this_bar,
+                is_dead=a.is_dead,
+                drawdown_pct=a.drawdown_pct,
+            )
+            for a in snap.agents
+        ]
+        bars.append(PlaybackBar(
+            bar_index=snap.bar_index,
+            timestamp=snap.timestamp.isoformat(),
+            candles=candles,
+            agents=agents,
+        ))
+
+    return PlaybackBarsResponse(bars=bars, total_bars=total_bars)

@@ -23,8 +23,7 @@ export function EquityCurve({
   const chartRef = useRef<IChartApi | null>(null)
   const [hoveredData, setHoveredData] = useState<{
     time: string
-    equity: number
-    pnl: number
+    value: number
   } | null>(null)
 
   useEffect(() => {
@@ -71,7 +70,7 @@ export function EquityCurve({
     // Prepare data for chart
     const chartData = data.map((point) => ({
       time: point.timestamp.split('T')[0] as string,
-      value: point.equity,
+      value: point.value,
     }))
 
     // Create equity line series
@@ -99,27 +98,6 @@ export function EquityCurve({
 
     areaSeries.setData(chartData)
 
-    // Add P&L line if enabled
-    if (showPnL) {
-      const pnlData = data.map((point) => ({
-        time: point.timestamp.split('T')[0] as string,
-        value: point.pnl,
-      }))
-
-      const pnlSeries = chart.addLineSeries({
-        color: '#6366f1',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        priceFormat: {
-          type: 'price',
-          precision: 2,
-          minMove: 0.01,
-        },
-      })
-
-      pnlSeries.setData(pnlData)
-    }
-
     // Subscribe to crosshair move
     chart.subscribeCrosshairMove((param) => {
       if (param.time) {
@@ -128,8 +106,7 @@ export function EquityCurve({
         if (point) {
           setHoveredData({
             time: timeStr,
-            equity: point.equity,
-            pnl: point.pnl,
+            value: point.value,
           })
         }
       } else {
@@ -167,11 +144,11 @@ export function EquityCurve({
   }
 
   // Calculate stats
-  const startEquity = data[0].equity
-  const endEquity = data[data.length - 1].equity
+  const startEquity = data[0].value
+  const endEquity = data[data.length - 1].value
   const totalReturn = ((endEquity - startEquity) / startEquity) * 100
-  const maxEquity = Math.max(...data.map((d) => d.equity))
-  const minEquity = Math.min(...data.map((d) => d.equity))
+  const maxEquity = Math.max(...data.map((d) => d.value))
+  const minEquity = Math.min(...data.map((d) => d.value))
 
   return (
     <div className={className}>
@@ -182,23 +159,13 @@ export function EquityCurve({
               <div className="h-0.5 w-4 bg-profit" />
               <span className="text-xs text-gray-400">Equity</span>
             </div>
-            {showPnL && (
-              <div className="flex items-center gap-2">
-                <div className="h-0.5 w-4 border-b border-dashed border-indigo-500" />
-                <span className="text-xs text-gray-400">P&L</span>
-              </div>
-            )}
           </div>
 
           {hoveredData ? (
             <div className="flex items-center gap-4 text-sm">
               <span className="text-gray-400">{hoveredData.time}</span>
               <span className="text-white">
-                ${hoveredData.equity.toLocaleString('en-US', { minimumFractionDigits: 2 })}
-              </span>
-              <span className={hoveredData.pnl >= 0 ? 'text-profit' : 'text-loss'}>
-                {hoveredData.pnl >= 0 ? '+' : ''}$
-                {hoveredData.pnl.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                ${hoveredData.value.toLocaleString('en-US', { minimumFractionDigits: 2 })}
               </span>
             </div>
           ) : (

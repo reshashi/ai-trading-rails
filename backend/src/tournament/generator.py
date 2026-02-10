@@ -104,6 +104,95 @@ EXIT_SIGNAL_TEMPLATES: dict[str, list[dict[str, Any]]] = {
     ],
 }
 
+# ---------------------------------------------------------------------------
+# Options strategy building blocks
+# ---------------------------------------------------------------------------
+
+OPTIONS_STRATEGY_TYPES = [
+    "covered_call",
+    "cash_secured_put",
+    "long_call",
+    "long_put",
+    "bull_call_spread",
+    "bear_put_spread",
+    "iron_condor",
+    "straddle",
+    "strangle",
+]
+
+OPTIONS_PARAMS: dict[str, dict[str, Any]] = {
+    "covered_call": {
+        "legs": 1, "delta_target": 0.30, "dte_range": (14, 45),
+    },
+    "cash_secured_put": {
+        "legs": 1, "delta_target": -0.25, "dte_range": (14, 45),
+    },
+    "long_call": {
+        "legs": 1, "delta_target": 0.50, "dte_range": (21, 60),
+    },
+    "long_put": {
+        "legs": 1, "delta_target": -0.50, "dte_range": (21, 60),
+    },
+    "bull_call_spread": {
+        "legs": 2, "long_delta": 0.50, "short_delta": 0.30, "dte_range": (21, 45),
+    },
+    "bear_put_spread": {
+        "legs": 2, "long_delta": -0.50, "short_delta": -0.30, "dte_range": (21, 45),
+    },
+    "iron_condor": {
+        "legs": 4,
+        "put_short_delta": -0.20, "call_short_delta": 0.20,
+        "wing_width": 0.05,
+        "dte_range": (21, 45),
+    },
+    "straddle": {
+        "legs": 2, "delta_target": 0.50, "dte_range": (14, 30),
+    },
+    "strangle": {
+        "legs": 2, "call_delta": 0.25, "put_delta": -0.25, "dte_range": (21, 45),
+    },
+}
+
+# Entry signals for options strategies use the same underlying signal types
+OPTIONS_ENTRY_SIGNAL_TEMPLATES: dict[str, list[dict[str, Any]]] = {
+    "covered_call": [
+        {"type": "rsi_overbought", "period": 14, "threshold": 60},
+        {"type": "bollinger_touch", "period": 20, "std_dev": 1.5, "band": "upper"},
+    ],
+    "cash_secured_put": [
+        {"type": "rsi_oversold", "period": 14, "threshold": 35},
+        {"type": "bollinger_touch", "period": 20, "std_dev": 1.5, "band": "lower"},
+    ],
+    "long_call": [
+        {"type": "ma_crossover", "fast_period": 10, "slow_period": 30, "direction": "bullish"},
+        {"type": "macd_crossover", "fast": 12, "slow": 26, "signal": 9, "direction": "bullish"},
+    ],
+    "long_put": [
+        {"type": "ma_crossover", "fast_period": 10, "slow_period": 30, "direction": "bearish"},
+        {"type": "macd_crossover", "fast": 12, "slow": 26, "signal": 9, "direction": "bearish"},
+    ],
+    "bull_call_spread": [
+        {"type": "rsi_oversold", "period": 14, "threshold": 40},
+        {"type": "adx_strength", "period": 14, "threshold": 20},
+    ],
+    "bear_put_spread": [
+        {"type": "rsi_overbought", "period": 14, "threshold": 60},
+        {"type": "adx_strength", "period": 14, "threshold": 20},
+    ],
+    "iron_condor": [
+        {"type": "bollinger_touch", "period": 20, "std_dev": 1.0, "band": "lower"},
+        {"type": "stochastic_oversold", "k_period": 14, "d_period": 3, "threshold": 40},
+    ],
+    "straddle": [
+        {"type": "atr_breakout", "period": 14, "multiplier": 1.0},
+        {"type": "volume_breakout", "lookback": 20, "multiplier": 1.5},
+    ],
+    "strangle": [
+        {"type": "bollinger_touch", "period": 20, "std_dev": 2.0, "band": "lower"},
+        {"type": "rsi_oversold", "period": 14, "threshold": 30},
+    ],
+}
+
 POSITION_SIZING_METHODS = [
     {"method": "fixed_fraction", "fraction": 0.02},
     {"method": "fixed_fraction", "fraction": 0.05},
@@ -181,16 +270,61 @@ class StrategyGenerator:
     ) -> list[AgentConfig]:
         """Generate diverse initial strategies for generation 1.
 
-        Distribution:
+        For equity:
         - 30% direct hypothesis followers (varied tactics)
         - 20% contrarian bets (against hypothesis)
         - 20% hedged / spread strategies
         - 15% fibonacci / technical analysis
         - 15% momentum / trend following
+
+        For options/mixed: ~50% options strategies are added.
         """
         agents: list[AgentConfig] = []
 
-        # Calculate allocation counts
+        # Determine how many options vs equity agents
+        use_options = config.asset_type in ("options", "mixed")
+        if config.asset_type == "options":
+            n_options = count
+            n_equity = 0
+        elif config.asset_type == "mixed":
+            n_options = max(1, round(count * 0.50))
+            n_equity = count - n_options
+        else:
+            n_options = 0
+            n_equity = count
+
+        agent_index = 0
+
+        # Generate options agents
+        if n_options > 0:
+            agents.extend(
+                self._generate_options_agents(config, n_options, agent_index)
+            )
+            agent_index += n_options
+
+        # Generate equity agents
+        if n_equity > 0:
+            agents.extend(
+                self._generate_equity_agents(config, n_equity, agent_index)
+            )
+
+        logger.info(
+            "generated_initial_strategies",
+            count=len(agents),
+            types=[a.config.get("strategy_type") for a in agents],
+            asset_type=config.asset_type,
+        )
+        return agents[:count]
+
+    def _generate_equity_agents(
+        self,
+        config: TournamentConfig,
+        count: int,
+        start_index: int = 0,
+    ) -> list[AgentConfig]:
+        """Generate equity-only agents."""
+        agents: list[AgentConfig] = []
+
         n_hypothesis = max(1, round(count * 0.30))
         n_contrarian = max(1, round(count * 0.20))
         n_spread = max(1, round(count * 0.20))
@@ -198,7 +332,6 @@ class StrategyGenerator:
         n_trend = count - n_hypothesis - n_contrarian - n_spread - n_fibonacci
         if n_trend < 1:
             n_trend = 1
-            # Steal from largest bucket
             n_hypothesis = count - n_contrarian - n_spread - n_fibonacci - n_trend
 
         allocations = [
@@ -209,10 +342,10 @@ class StrategyGenerator:
             ("trend_following", n_trend),
         ]
 
-        agent_index = 0
+        agent_index = start_index
         for strategy_type, n in allocations:
             for _j in range(n):
-                if agent_index >= count:
+                if agent_index >= start_index + count:
                     break
                 local_rng = random.Random(
                     _deterministic_seed(config.hypothesis, agent_index, strategy_type)
@@ -221,7 +354,6 @@ class StrategyGenerator:
                 risk_profile = self._pick_risk_profile(local_rng)
                 position_sizing = local_rng.choice(POSITION_SIZING_METHODS)
                 risk_rules = dict(RISK_RULE_PROFILES[risk_profile])
-                # Clamp to tournament guardrails
                 risk_rules["max_position_pct"] = min(
                     risk_rules["max_position_pct"], config.max_position_pct
                 )
@@ -241,6 +373,7 @@ class StrategyGenerator:
                     "risk_rules": risk_rules,
                     "symbols": config.symbols,
                     "generation": 1,
+                    "is_options": False,
                 }
 
                 agent = AgentConfig(
@@ -264,12 +397,92 @@ class StrategyGenerator:
                 agents.append(agent)
                 agent_index += 1
 
-        logger.info(
-            "generated_initial_strategies",
-            count=len(agents),
-            types=[a.config.get("strategy_type") for a in agents],
-        )
-        return agents[:count]
+        return agents
+
+    def _generate_options_agents(
+        self,
+        config: TournamentConfig,
+        count: int,
+        start_index: int = 0,
+    ) -> list[AgentConfig]:
+        """Generate options strategy agents."""
+        agents: list[AgentConfig] = []
+        agent_index = start_index
+
+        for i in range(count):
+            if agent_index >= start_index + count:
+                break
+            local_rng = random.Random(
+                _deterministic_seed(config.hypothesis, agent_index, "options")
+            )
+
+            strategy_type = local_rng.choice(OPTIONS_STRATEGY_TYPES)
+            params = deepcopy(OPTIONS_PARAMS[strategy_type])
+            risk_profile = self._pick_risk_profile(local_rng)
+            risk_rules = dict(RISK_RULE_PROFILES[risk_profile])
+            risk_rules["max_position_pct"] = min(
+                risk_rules["max_position_pct"], config.max_position_pct
+            )
+            risk_rules["max_daily_loss_pct"] = min(
+                risk_rules["max_daily_loss_pct"], config.max_daily_loss_pct
+            )
+
+            # Pick entry signals from options templates
+            templates = OPTIONS_ENTRY_SIGNAL_TEMPLATES.get(
+                strategy_type, OPTIONS_ENTRY_SIGNAL_TEMPLATES["long_call"]
+            )
+            n_signals = local_rng.randint(1, min(2, len(templates)))
+            entry_signals = [
+                self._vary_signal(deepcopy(s), local_rng)
+                for s in local_rng.sample(templates, k=n_signals)
+            ]
+
+            # Vary the options params slightly
+            dte_range = params.get("dte_range", (21, 45))
+            params["dte_bars"] = local_rng.randint(dte_range[0], dte_range[1])
+            for key in ["delta_target", "long_delta", "short_delta",
+                        "put_short_delta", "call_short_delta", "call_delta", "put_delta"]:
+                if key in params:
+                    noise = local_rng.gauss(0, 0.05)
+                    params[key] = round(params[key] * (1 + noise), 3)
+
+            position_sizing = local_rng.choice(POSITION_SIZING_METHODS)
+
+            strategy_config: dict[str, Any] = {
+                "strategy_type": strategy_type,
+                "time_horizon": "swing",
+                "entry_signals": entry_signals,
+                "exit_signals": [],  # Options exits are handled by expiry/targets
+                "position_sizing": deepcopy(position_sizing),
+                "risk_rules": risk_rules,
+                "symbols": config.symbols,
+                "generation": 1,
+                "is_options": True,
+                "options_params": params,
+            }
+
+            agent = AgentConfig(
+                name=f"gen1_opt_{strategy_type}_{agent_index:03d}",
+                strategy_name=f"opt_{strategy_type}",
+                initial_capital=config.initial_capital_per_agent,
+                paper_trading=True,
+                max_position_size=config.initial_capital_per_agent * Decimal(
+                    str(risk_rules["max_position_pct"])
+                ),
+                daily_loss_limit=config.initial_capital_per_agent * Decimal(
+                    str(risk_rules["max_daily_loss_pct"])
+                ),
+                max_drawdown_pct=Decimal(str(config.max_drawdown_pct * 100)),
+                description=(
+                    f"Gen-1 options {strategy_type} agent ({risk_profile} risk) "
+                    f"for hypothesis: {config.hypothesis[:80]}"
+                ),
+                config=strategy_config,
+            )
+            agents.append(agent)
+            agent_index += 1
+
+        return agents
 
     async def evolve_strategies(
         self,

@@ -29,7 +29,9 @@ from .generator import StrategyGenerator
 from .historical_data import HistoricalDataManager, TimeWindows
 from .knowledge import KnowledgeBase
 from .models import (
+    AgentBarState,
     AgentSimState,
+    BarSnapshot,
     GenerationResult,
     GenerationStatus,
     KnowledgeEntry,
@@ -38,6 +40,7 @@ from .models import (
     TournamentConfig,
     TournamentStatus,
 )
+from .options_chain import OptionsChainSimulator, SimulatedOptionsChain, SimulatedOptionQuote
 from .orchestrator import TournamentOrchestrator
 from .selector import TournamentSelector
 
@@ -49,6 +52,7 @@ __all__ = [
     "TournamentSelector",
     "KnowledgeBase",
     "HistoricalDataManager",
+    "OptionsChainSimulator",
     # Models
     "TournamentConfig",
     "TournamentStatus",
@@ -56,7 +60,11 @@ __all__ = [
     "GenerationResult",
     "KnowledgeEntry",
     "AgentSimState",
+    "AgentBarState",
+    "BarSnapshot",
     "SimulatedPosition",
     "SimulatedTrade",
+    "SimulatedOptionsChain",
+    "SimulatedOptionQuote",
     "TimeWindows",
 ]

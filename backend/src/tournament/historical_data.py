@@ -234,6 +234,108 @@ class HistoricalDataManager:
         else:
             return dict(self._training_bars), "training"
 
+    async def initialize_with_dates(
+        self,
+        symbols: list[str],
+        start_date: str,
+        end_date: str,
+        timeframe: str = "1h",
+        warmup_bars: int = 50,
+    ) -> TimeWindows:
+        """Fetch real data for a specific date range.
+
+        Args:
+            symbols: List of ticker symbols.
+            start_date: ISO date string (e.g. "2025-06-01").
+            end_date: ISO date string (e.g. "2025-12-31").
+            timeframe: Bar interval string.
+            warmup_bars: Extra leading bars for indicator warm-up.
+
+        Returns:
+            The TimeWindows for this date range.
+        """
+        from datetime import datetime as dt
+
+        tf = _TIMEFRAME_MAP.get(timeframe)
+        if tf is None:
+            raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+        start_dt = dt.fromisoformat(start_date)
+        end_dt = dt.fromisoformat(end_date)
+        if end_dt <= start_dt:
+            raise ValueError("end_date must be after start_date")
+
+        # Estimate bars needed
+        interval_seconds = self._expected_interval_seconds(tf)
+        total_seconds = (end_dt - start_dt).total_seconds()
+        estimated_bars = int(total_seconds / interval_seconds) + warmup_bars + 50
+
+        # Fetch data
+        for symbol in symbols:
+            logger.info(
+                "fetching_historical_data_for_dates",
+                symbol=symbol,
+                start_date=start_date,
+                end_date=end_date,
+                estimated_bars=estimated_bars,
+            )
+            bars = await self._provider.get_historical(
+                symbol=symbol,
+                timeframe=tf,
+                bars=min(estimated_bars, 5000),
+            )
+            if len(bars) < warmup_bars + 10:
+                raise ValueError(
+                    f"Insufficient data for {symbol}: got {len(bars)} bars"
+                )
+            self._all_bars[symbol] = bars
+
+        # Filter bars to the date range (with warmup prepended)
+        for symbol in symbols:
+            all_bars = self._all_bars[symbol]
+            # Find the index where start_date begins
+            warmup_start_idx = 0
+            for i, bar in enumerate(all_bars):
+                if bar.timestamp >= start_dt:
+                    warmup_start_idx = max(0, i - warmup_bars)
+                    break
+
+            # Find the end index
+            end_idx = len(all_bars)
+            for i, bar in enumerate(all_bars):
+                if bar.timestamp > end_dt:
+                    end_idx = i
+                    break
+
+            self._training_bars[symbol] = all_bars[warmup_start_idx:end_idx]
+            # Use the same data for exam (no separate exam window in date mode)
+            self._exam_bars[symbol] = all_bars[warmup_start_idx:end_idx]
+
+        first_symbol = symbols[0]
+        train_data = self._training_bars[first_symbol]
+        if len(train_data) < 2:
+            raise ValueError("Not enough bars in the specified date range")
+
+        self._time_windows = TimeWindows(
+            training_start=train_data[0].timestamp,
+            training_end=train_data[-1].timestamp,
+            exam_start=train_data[0].timestamp,
+            exam_end=train_data[-1].timestamp,
+            warmup_bars=warmup_bars,
+            training_bars=len(train_data),
+            exam_bars=len(train_data),
+        )
+        self._initialized = True
+
+        logger.info(
+            "historical_data_initialized_with_dates",
+            symbols=symbols,
+            period=f"{self._time_windows.training_start} -> {self._time_windows.training_end}",
+            bars=len(train_data),
+        )
+
+        return self._time_windows
+
     @staticmethod
     def _expected_interval_seconds(tf: Timeframe) -> float:
         """Expected seconds between consecutive bars for a timeframe."""

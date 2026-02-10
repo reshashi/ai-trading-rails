@@ -47,36 +47,25 @@ const positionColumns: Column<Position>[] = [
     align: 'right',
   },
   {
-    key: 'avgEntryPrice',
+    key: 'averageCost',
     header: 'Avg Entry',
-    accessor: (row) => `$${row.avgEntryPrice.toFixed(2)}`,
+    accessor: (row) => `$${row.averageCost.toFixed(2)}`,
     sortable: true,
     align: 'right',
   },
   {
-    key: 'currentPrice',
-    header: 'Current',
-    accessor: (row) => `$${row.currentPrice.toFixed(2)}`,
+    key: 'marketValue',
+    header: 'Market Value',
+    accessor: (row) => `$${row.marketValue.toFixed(2)}`,
     sortable: true,
     align: 'right',
   },
   {
-    key: 'unrealizedPnL',
+    key: 'unrealizedPnl',
     header: 'P&L',
     accessor: (row) => (
-      <span className={row.unrealizedPnL >= 0 ? 'text-profit' : 'text-loss'}>
-        {formatCurrency(row.unrealizedPnL)}
-      </span>
-    ),
-    sortable: true,
-    align: 'right',
-  },
-  {
-    key: 'unrealizedPnLPercent',
-    header: '%',
-    accessor: (row) => (
-      <span className={row.unrealizedPnLPercent >= 0 ? 'text-profit' : 'text-loss'}>
-        {formatPercent(row.unrealizedPnLPercent)}
+      <span className={row.unrealizedPnl >= 0 ? 'text-profit' : 'text-loss'}>
+        {formatCurrency(row.unrealizedPnl)}
       </span>
     ),
     sortable: true,
@@ -88,9 +77,9 @@ const positionColumns: Column<Position>[] = [
 
 const tradeColumns: Column<Trade>[] = [
   {
-    key: 'timestamp',
+    key: 'executedAt',
     header: 'Time',
-    accessor: (row) => formatDate(row.timestamp),
+    accessor: (row) => formatDate(row.executedAt),
     sortable: true,
   },
   {
@@ -106,7 +95,7 @@ const tradeColumns: Column<Trade>[] = [
       <span
         className={clsx(
           'rounded px-2 py-0.5 text-xs font-medium uppercase',
-          row.side === 'buy' ? 'bg-green-900/50 text-green-400' : 'bg-red-900/50 text-red-400'
+          row.side === 'BUY' ? 'bg-green-900/50 text-green-400' : 'bg-red-900/50 text-red-400'
         )}
       >
         {row.side}
@@ -125,26 +114,6 @@ const tradeColumns: Column<Trade>[] = [
     key: 'price',
     header: 'Price',
     accessor: (row) => `$${row.price.toFixed(2)}`,
-    sortable: true,
-    align: 'right',
-  },
-  {
-    key: 'status',
-    header: 'Status',
-    accessor: (row) => <StatusBadge status={row.status} size="sm" />,
-    sortable: true,
-  },
-  {
-    key: 'pnl',
-    header: 'P&L',
-    accessor: (row) =>
-      row.pnl !== null ? (
-        <span className={row.pnl >= 0 ? 'text-profit' : 'text-loss'}>
-          {formatCurrency(row.pnl)}
-        </span>
-      ) : (
-        '-'
-      ),
     sortable: true,
     align: 'right',
   },
@@ -264,8 +233,8 @@ export default function AgentDetailPage() {
           size="md"
         />
         <MetricCard
-          label="Open Positions"
-          value={agent.openPositions}
+          label="Total Trades"
+          value={agent.totalTrades}
           format="number"
           variant="neutral"
           size="md"
@@ -275,15 +244,15 @@ export default function AgentDetailPage() {
       {/* Capital Info */}
       <div className="mb-8 grid grid-cols-1 gap-4 lg:grid-cols-3">
         <div className="rounded-lg bg-gray-800 p-4">
-          <p className="text-sm text-gray-400">Capital Allocated</p>
+          <p className="text-sm text-gray-400">Initial Capital</p>
           <p className="text-xl font-bold text-white">
-            ${agent.capitalAllocated.toLocaleString('en-US')}
+            ${agent.initialCapital.toLocaleString('en-US')}
           </p>
         </div>
         <div className="rounded-lg bg-gray-800 p-4">
-          <p className="text-sm text-gray-400">Current Equity</p>
+          <p className="text-sm text-gray-400">Current Capital</p>
           <p className="text-xl font-bold text-white">
-            ${agent.currentEquity.toLocaleString('en-US')}
+            ${agent.currentCapital.toLocaleString('en-US')}
           </p>
         </div>
         <div className="rounded-lg bg-gray-800 p-4">
@@ -314,10 +283,10 @@ export default function AgentDetailPage() {
         <DataTable
           data={positions || []}
           columns={positionColumns}
-          keyExtractor={(row) => row.id}
+          keyExtractor={(row) => row.symbol}
           loading={positionsLoading}
           emptyMessage="No open positions"
-          defaultSortKey="unrealizedPnL"
+          defaultSortKey="unrealizedPnl"
         />
       </div>
 
@@ -332,7 +301,7 @@ export default function AgentDetailPage() {
           keyExtractor={(row) => row.id}
           loading={tradesLoading}
           emptyMessage="No trades yet"
-          defaultSortKey="timestamp"
+          defaultSortKey="executedAt"
         />
       </div>
 
@@ -345,8 +314,8 @@ export default function AgentDetailPage() {
             <p className="text-white">{formatDate(agent.createdAt)}</p>
           </div>
           <div>
-            <p className="text-gray-400">Last Trade</p>
-            <p className="text-white">{formatDate(agent.lastTradeAt)}</p>
+            <p className="text-gray-400">Paper Trading</p>
+            <p className="text-white">{agent.paperTrading ? 'Yes' : 'No'}</p>
           </div>
           <div>
             <p className="text-gray-400">Agent ID</p>

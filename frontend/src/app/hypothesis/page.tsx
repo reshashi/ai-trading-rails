@@ -22,18 +22,17 @@ function formatPercent(value: number): string {
 // ===== Experiment Card Component =====
 
 function ExperimentCard({ experiment }: { experiment: Experiment }) {
-  const statusColors = {
-    draft: 'border-gray-600',
+  const statusColors: Record<string, string> = {
+    pending: 'border-gray-600',
     running: 'border-blue-500',
     completed: 'border-green-500',
-    failed: 'border-red-500',
   }
 
   return (
     <div
       className={clsx(
         'rounded-lg border-l-4 bg-gray-800 p-4 transition-colors hover:bg-gray-750',
-        statusColors[experiment.status]
+        statusColors[experiment.status] || 'border-gray-600'
       )}
     >
       <div className="flex items-start justify-between">
@@ -47,50 +46,26 @@ function ExperimentCard({ experiment }: { experiment: Experiment }) {
       {/* Dates */}
       <div className="mt-4 flex items-center gap-4 text-xs text-gray-500">
         <span>Created: {formatDate(experiment.createdAt)}</span>
-        {experiment.startDate && <span>Started: {formatDate(experiment.startDate)}</span>}
-        {experiment.endDate && <span>Ended: {formatDate(experiment.endDate)}</span>}
+        <span>Duration: {experiment.durationDays} days</span>
       </div>
 
-      {/* Results (if completed) */}
-      {experiment.results && (
-        <div className="mt-4 grid grid-cols-3 gap-4 border-t border-gray-700 pt-4">
-          <div>
-            <p className="text-xs text-gray-500">Return</p>
-            <p
-              className={clsx(
-                'font-semibold',
-                experiment.results.totalReturn >= 0 ? 'text-profit' : 'text-loss'
-              )}
-            >
-              {formatPercent(experiment.results.totalReturn)}
-            </p>
-          </div>
-          <div>
-            <p className="text-xs text-gray-500">Sharpe</p>
-            <p className="font-semibold text-white">
-              {experiment.results.sharpeRatio.toFixed(2)}
-            </p>
-          </div>
-          <div>
-            <p className="text-xs text-gray-500">Win Rate</p>
-            <p className="font-semibold text-white">{experiment.results.winRate}%</p>
-          </div>
-        </div>
-      )}
-
-      {/* Conclusion (if completed) */}
-      {experiment.results?.conclusion && (
-        <div className="mt-3 rounded bg-gray-900/50 p-2">
-          <p className="text-xs text-gray-400">
-            <span className="font-medium">Conclusion: </span>
-            {experiment.results.conclusion}
+      {/* Info */}
+      <div className="mt-4 grid grid-cols-2 gap-4 border-t border-gray-700 pt-4">
+        <div>
+          <p className="text-xs text-gray-500">Initial Capital</p>
+          <p className="font-semibold text-white">
+            ${experiment.initialCapital.toLocaleString('en-US')}
           </p>
         </div>
-      )}
+        <div>
+          <p className="text-xs text-gray-500">Status</p>
+          <p className="font-semibold text-white capitalize">{experiment.status}</p>
+        </div>
+      </div>
 
       {/* Actions */}
       <div className="mt-4 flex justify-end gap-2">
-        {experiment.status === 'draft' && (
+        {experiment.status === 'pending' && (
           <button className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700">
             Start Experiment
           </button>
@@ -121,8 +96,7 @@ export default function HypothesisLabPage() {
     successRate: (() => {
       const completed = experiments?.filter((e) => e.status === 'completed') || []
       if (completed.length === 0) return 0
-      const successful = completed.filter((e) => (e.results?.totalReturn || 0) > 0).length
-      return Math.round((successful / completed.length) * 100)
+      return Math.round((completed.length / (experiments?.length || 1)) * 100)
     })(),
   }
 
@@ -186,7 +160,7 @@ export default function HypothesisLabPage() {
           Completed
         </button>
         <button className="rounded-lg px-4 py-2 text-sm font-medium text-gray-400 hover:bg-gray-800 hover:text-white">
-          Draft
+          Pending
         </button>
       </div>
 

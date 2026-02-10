@@ -267,6 +267,9 @@ export interface TournamentConfig {
   generationDurationHours: number
   initialCapitalPerAgent: number
   maxGenerations: number
+  assetType?: string
+  startDate?: string
+  endDate?: string
 }
 
 export interface Generation {
@@ -663,6 +666,88 @@ export function useAdvanceTournament() {
       queryClient.invalidateQueries({ queryKey: ['tournament', id] })
       queryClient.invalidateQueries({ queryKey: ['tournaments'] })
       queryClient.invalidateQueries({ queryKey: ['tournament-leaderboard', id] })
+    },
+  })
+}
+
+// =====================================================
+// Playback Types & Hooks
+// =====================================================
+
+export interface PlaybackMetadata {
+  total_bars: number
+  symbols: string[]
+  agents: Array<{ id: string; name: string; strategy_type: string; is_options: boolean }>
+  start_time: string | null
+  end_time: string | null
+}
+
+export interface PlaybackBarData {
+  bar_index: number
+  timestamp: string
+  candles: Record<string, { o: number; h: number; l: number; c: number; v: number }>
+  agents: Array<{
+    id: string
+    equity: number
+    cash: number
+    positions_count: number
+    trade: Record<string, unknown> | null
+    is_dead: boolean
+    drawdown_pct: number
+  }>
+}
+
+export interface PlaybackBarsData {
+  bars: PlaybackBarData[]
+  total_bars: number
+}
+
+export function usePlaybackMetadata(tournamentId: string, genNum: number) {
+  return useQuery({
+    queryKey: ['playback-metadata', tournamentId, genNum],
+    queryFn: () =>
+      fetchWithFallback<PlaybackMetadata>(
+        `/api/tournaments/${tournamentId}/playback/metadata?gen=${genNum}`,
+        { total_bars: 0, symbols: [], agents: [], start_time: null, end_time: null }
+      ),
+    enabled: !!tournamentId,
+    staleTime: Infinity,
+  })
+}
+
+export function usePlaybackBars(
+  tournamentId: string,
+  genNum: number,
+  from: number,
+  to: number,
+  enabled: boolean = true
+) {
+  return useQuery({
+    queryKey: ['playback-bars', tournamentId, genNum, from, to],
+    queryFn: () =>
+      fetchWithFallback<PlaybackBarsData>(
+        `/api/tournaments/${tournamentId}/playback/bars?gen=${genNum}&from=${from}&to=${to}`,
+        { bars: [], total_bars: 0 }
+      ),
+    enabled: enabled && !!tournamentId,
+    staleTime: Infinity,
+  })
+}
+
+export function useValidateDates() {
+  return useMutation({
+    mutationFn: async (data: {
+      symbols: string[]
+      start_date: string
+      end_date: string
+      timeframe: string
+    }) => {
+      const response = await fetch(`${API_URL}/api/tournaments/validate-dates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      })
+      return response.json() as Promise<{ valid: boolean; available_bars: number; error?: string }>
     },
   })
 }

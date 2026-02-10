@@ -3,7 +3,7 @@
 import { useState, useMemo } from 'react'
 import { clsx } from 'clsx'
 import { useAgents } from '@/lib/api'
-import { useTradingStore, processAgents, getUniqueStrategies, type SortField } from '@/lib/store'
+import { useTradingStore, processAgents, type SortField } from '@/lib/store'
 import { AgentCard } from '@/components/AgentCard'
 import { MetricCard } from '@/components/MetricCard'
 
@@ -125,7 +125,7 @@ export default function AgentsPage() {
 
   const {
     filters,
-    setFilter,
+    setFilters,
     sortField,
     sortDirection,
     setSortField,
@@ -139,12 +139,6 @@ export default function AgentsPage() {
     if (!agents) return []
     return processAgents(agents, filters, sortField, sortDirection)
   }, [agents, filters, sortField, sortDirection])
-
-  // Get unique strategies for filter dropdown
-  const strategies = useMemo(() => {
-    if (!agents) return []
-    return getUniqueStrategies(agents)
-  }, [agents])
 
   // Handle sort click
   const handleSortClick = (field: SortField) => {
@@ -220,33 +214,23 @@ export default function AgentsPage() {
         <div className="flex flex-wrap items-end gap-4">
           <div className="w-64">
             <SearchInput
-              value={filters.searchQuery}
-              onChange={(value) => setFilter('searchQuery', value)}
+              value={filters.search}
+              onChange={(value) => setFilters({ search: value })}
               placeholder="Search agents..."
             />
           </div>
 
           <FilterSelect
             label="Status"
-            value={filters.status}
+            value={filters.status.length > 0 ? filters.status[0] : 'all'}
             options={[
               { value: 'all', label: 'All Status' },
               { value: 'active', label: 'Active' },
               { value: 'paused', label: 'Paused' },
-              { value: 'stopped', label: 'Stopped' },
+              { value: 'terminated', label: 'Terminated' },
               { value: 'error', label: 'Error' },
             ]}
-            onChange={(value) => setFilter('status', value as typeof filters.status)}
-          />
-
-          <FilterSelect
-            label="Strategy"
-            value={filters.strategy}
-            options={[
-              { value: 'all', label: 'All Strategies' },
-              ...strategies.map((s) => ({ value: s, label: s })),
-            ]}
-            onChange={(value) => setFilter('strategy', value)}
+            onChange={(value) => setFilters({ status: value === 'all' ? [] : [value] })}
           />
         </div>
 
@@ -375,9 +359,7 @@ export default function AgentsPage() {
           </p>
           <button
             onClick={() => {
-              setFilter('searchQuery', '')
-              setFilter('status', 'all')
-              setFilter('strategy', 'all')
+              setFilters({ search: '', status: [] })
             }}
             className="mt-4 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700"
           >

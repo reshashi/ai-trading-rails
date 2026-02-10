@@ -99,7 +99,7 @@ export function AgentCard({ agent, rank, showRank = false, className }: AgentCar
       <div className="mt-4 flex items-center justify-between border-t border-gray-700 pt-3 text-xs text-gray-500">
         <span>Max DD: {formatPercent(agent.maxDrawdown)}</span>
         <span>{agent.totalTrades} trades</span>
-        <span>{agent.openPositions} open</span>
+        <span>{agent.paperTrading ? 'Paper' : 'Live'}</span>
       </div>
     </Link>
   )
